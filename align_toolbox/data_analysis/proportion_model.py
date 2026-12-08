@@ -1,11 +1,13 @@
 import json
 import logging
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from functools import cached_property
 from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
-from itertools import combinations, product
+from itertools import combinations
 from pathlib import Path
 from typing import Literal
 from warnings import warn
@@ -39,7 +41,9 @@ __all__ = [
     "fit_proportion_model",
     "fit_provenance",
     "series_at_development_percentages",
+    "recorded_fit_arguments",
     "table_data_hash",
+    "table_genotype_coding",
     "times_at_development_percentages",
     "to_json_compatible",
 ]
@@ -49,7 +53,7 @@ logger = logging.getLogger(__name__)
 LIKELIHOODS = ("normal", "student_t")
 REFERENCE_SHAPES = ("linear", "spline", "auto")
 SUPPORT_LABELS = ("in", "gap", "out")
-SINGLE_FACTOR_NAME = "condition"
+REFERENCE_CELL = "reference"
 
 N_STAGES = 4
 # canonical development percentages are rounded to this many decimals
@@ -490,114 +494,106 @@ def table_data_hash(table: pd.DataFrame) -> str:
 
 # GENOTYPE CODING
 
-Effect = tuple[tuple[str, str], ...]
+GenotypeSpec = dict[str, list | dict | Callable[[dict], bool]]
 
 
-def _effect_label(effect: Effect) -> str:
-    """Display name of an effect, e.g. ``"yap1[abt7]:tir[col-10]"``."""
-    return ":".join(f"{factor}[{level}]" for factor, level in effect)
-
-
-def _cell_label(factor_names: list[str], levels: dict[str, str]) -> str:
-    """Display label of a genotype cell, e.g. ``"yap1=abt7, tir=col-10"``."""
-    return ", ".join(f"{name}={levels[name]}" for name in factor_names)
-
-
-def _effect_is_active(effect: Effect, levels: dict[str, str]) -> bool:
-    """Whether every (factor, level) pair of ``effect`` matches ``levels``."""
-    return all(
-        factor in levels and str(levels[factor]) == level for factor, level in effect
-    )
-
-
-def _derive_effects_and_cells(
-    factor_names: list[str],
-    reference: dict[str, str],
-    levels: dict[str, list[str]],
-    condition_levels: dict[int, dict[str, str]],
-) -> tuple[list[Effect], list[dict[str, str]]]:
+def _condition_factors(
+    genotype: GenotypeSpec,
+    conditions: list[int],
+    conditions_struct: list | None = None,
+) -> dict[int, frozenset[str]]:
     """
-    Derive the informed effects and the observed cells of a treatment coding.
+    Resolve a genotype spec into the set of factors each condition has.
 
     Parameters:
-        factor_names (list[str]): Factor names.
-        reference (dict[str, str]): Reference level of each factor.
-        levels (dict[str, list[str]]): Levels of each factor, reference first.
-        condition_levels (dict[int, dict[str, str]]): Factor levels of each
-            coded condition.
+        genotype (dict): Factor name to its entries, as for a condition table; see
+            ``build_genotype_coding``.
+        conditions (list[int]): Condition ids, in the order of list entries.
+        conditions_struct (list or None): Condition dicts indexed by condition id;
+            required for callable entries. (default: None)
 
     Returns:
-        tuple[list[Effect], list[dict[str, str]]]: Every main effect and
-            interaction active in at least one condition, by increasing order,
-            and the levels of each distinct cell in condition order, reference
-            first.
+        dict[int, frozenset[str]]: Factors present in each condition.
+
+    Raises:
+        ValueError: If a list has a different length than ``conditions``, a
+            callable is given without ``conditions_struct``, or a row is neither a
+            list, a dict nor a callable.
     """
-    candidates = [
-        tuple(zip(combo, combo_levels))
-        for order in range(1, len(factor_names) + 1)
-        for combo in combinations(factor_names, order)
-        for combo_levels in product(*(levels[name][1:] for name in combo))
-    ]
-    effects = [
-        effect
-        for effect in candidates
-        if any(_effect_is_active(effect, lv) for lv in condition_levels.values())
-    ]
-    cell_levels = []
-    for c in sorted(condition_levels, key=lambda c: condition_levels[c] != reference):
-        if condition_levels[c] not in cell_levels:
-            cell_levels.append(dict(condition_levels[c]))
-    return effects, cell_levels
+    present = {int(c): set() for c in conditions}
+    for factor, entries in genotype.items():
+        if callable(entries):
+            if conditions_struct is None:
+                raise ValueError(
+                    f"Genotype factor {factor!r} is a callable; pass "
+                    "`conditions_struct` to evaluate it."
+                )
+            entries = [entries(conditions_struct[c]) for c in present]
+        elif isinstance(entries, dict):
+            entries = [entries.get(c, False) for c in present]
+        elif isinstance(entries, list | tuple):
+            if len(entries) != len(present):
+                raise ValueError(
+                    f"Genotype factor {factor!r} has {len(entries)} entries but there "
+                    f"are {len(present)} conditions {list(present)}."
+                )
+        else:
+            raise ValueError(
+                f"Genotype factor {factor!r} must be a list, a dict or a callable, "
+                f"got {type(entries).__name__}."
+            )
+        for c, has_factor in zip(present, entries):
+            if has_factor:
+                present[c].add(factor)
+    return {c: frozenset(factors) for c, factors in present.items()}
 
 
 @dataclass
 class GenotypeCoding:
     """
-    Treatment coding of genotype factors with all interactions.
+    Treatment coding of binary (present/absent) genotype factors with all interactions.
 
-    Effects and cells are stored structurally; their names are display labels
-    derived from the structure and never parsed, so factor and level names may
-    contain any character.
+    The reference cell is the one lacking every factor. An effect is a set of
+    factors, active in a cell that has all of them: one factor for a main effect,
+    several for an interaction. Only effects active in some coded condition are
+    kept, since no data inform the others.
 
     Attributes:
-        factor_names (list[str]): Factor names, in the order of ``reference``.
-        reference (dict[str, str]): Reference level of each factor.
-        levels (dict[str, list[str]]): Levels of each factor, reference first.
-        condition_levels (dict[int, dict[str, str]]): Factor levels of each
+        factor_names (list[str]): Factor names, in the order of the genotype spec.
+        condition_factors (dict[int, frozenset[str]]): Factors present in each
             coded condition.
-        effects (list[tuple[tuple[str, str], ...]]): Design columns, each a tuple
-            of ``(factor, level)`` pairs: one pair for a main effect, several for
-            an interaction.
-        cell_levels (list[dict[str, str]]): Factor levels of the observed
-            genotype cells, reference first.
     """
 
     factor_names: list[str]
-    reference: dict[str, str]
-    levels: dict[str, list[str]]
-    condition_levels: dict[int, dict[str, str]]
-    effects: list[Effect]
-    cell_levels: list[dict[str, str]]
+    condition_factors: dict[int, frozenset[str]]
 
-    def __setstate__(self, state: dict) -> None:
-        # codings pickled before effects were structured stored their names only
-        if "effects" not in state:
-            state = {
-                key: state[key]
-                for key in ("factor_names", "reference", "levels", "condition_levels")
-            }
-            state["effects"], state["cell_levels"] = _derive_effects_and_cells(
-                state["factor_names"],
-                state["reference"],
-                state["levels"],
-                state["condition_levels"],
-            )
-        self.__dict__.update(state)
+    def ordered(self, factors: frozenset[str]) -> tuple[str, ...]:
+        """Factors of ``factors`` in the order of ``factor_names``."""
+        return tuple(name for name in self.factor_names if name in factors)
+
+    @cached_property
+    def effects(self) -> list[tuple[str, ...]]:
+        """Design columns, each a tuple of factor names, by increasing order."""
+        return [
+            effect
+            for order in range(1, len(self.factor_names) + 1)
+            for effect in combinations(self.factor_names, order)
+            if any(set(effect) <= f for f in self.condition_factors.values())
+        ]
+
+    @cached_property
+    def cell_factors(self) -> list[frozenset[str]]:
+        """Factors of each observed cell, reference first, then in condition order."""
+        cells = [frozenset()]
+        for factors in self.condition_factors.values():
+            if factors not in cells:
+                cells.append(factors)
+        return cells
 
     @property
     def effect_names(self) -> list[str]:
-        """Display names of the design columns, e.g. ``"yap1[abt7]:tir[col-10]"``."""
-        return [_effect_label(effect) for effect in self.effects]
+        """Display names of the design columns, e.g. ``"raga-1:AID × auxin"``."""
+        return [" × ".join(effect) for effect in self.effects]
 
     @property
     def is_main_effect(self) -> np.ndarray:
@@ -607,24 +603,24 @@ class GenotypeCoding:
     @property
     def cells(self) -> list[str]:
         """Labels of the observed genotype cells, reference first."""
-        return [self.cell_label(levels) for levels in self.cell_levels]
+        return [self.cell_label(factors) for factors in self.cell_factors]
 
     @property
     def reference_cell(self) -> str:
-        """Label of the cell where every factor is at its reference level."""
-        return self.cell_label(self.cell_levels[0])
+        """Label of the cell lacking every factor."""
+        return REFERENCE_CELL
 
-    def cell_label(self, levels: dict[str, str]) -> str:
+    def cell_label(self, factors: frozenset[str]) -> str:
         """
-        Label a genotype cell from its factor levels.
+        Label a genotype cell from the factors it has.
 
         Parameters:
-            levels (dict[str, str]): Level of each factor.
+            factors (frozenset[str]): Factors present in the cell.
 
         Returns:
-            str: Label such as ``"yap1=abt7, tir=col-10"``.
+            str: Label such as ``"raga-1:AID + auxin"``, or ``"reference"``.
         """
-        return _cell_label(self.factor_names, levels)
+        return " + ".join(self.ordered(factors)) or REFERENCE_CELL
 
     def cell_of_condition(self, condition_id: int) -> str:
         """
@@ -636,24 +632,19 @@ class GenotypeCoding:
         Returns:
             str: Cell label.
         """
-        return self.cell_label(self.condition_levels[condition_id])
+        return self.cell_label(self.condition_factors[condition_id])
 
-    def effect_vector(self, levels: dict[str, str]) -> np.ndarray:
+    def effect_vector(self, factors: frozenset[str]) -> np.ndarray:
         """
         Return the design row of a genotype cell.
 
-        An effect is active when every ``(factor, level)`` pair in it matches
-        ``levels``.
-
         Parameters:
-            levels (dict[str, str]): Level of each factor.
+            factors (frozenset[str]): Factors present in the cell.
 
         Returns:
             np.ndarray: 0/1 vector of shape ``(n_effects,)``.
         """
-        return np.array(
-            [float(_effect_is_active(effect, levels)) for effect in self.effects]
-        )
+        return np.array([float(set(effect) <= factors) for effect in self.effects])
 
     def design_matrix(self, condition_ids: list[int]) -> pd.DataFrame:
         """
@@ -668,154 +659,98 @@ class GenotypeCoding:
         """
         return pd.DataFrame(
             np.array(
-                [self.effect_vector(self.condition_levels[c]) for c in condition_ids]
+                [self.effect_vector(self.condition_factors[c]) for c in condition_ids]
             ).reshape(len(condition_ids), len(self.effects)),
             index=pd.Index(condition_ids, name="condition_id"),
             columns=self.effect_names,
         )
 
-    def resolve_cell(self, cell: int | str | dict[str, str]) -> dict[str, str]:
+    def resolve_cell(self, cell: int | str) -> frozenset[str]:
         """
-        Return the factor levels of a fitted genotype cell.
+        Return the factors of a fitted genotype cell.
 
         Parameters:
-            cell (int, str or dict[str, str]): A condition id, an exact cell
-                label, or the factor levels of the cell.
+            cell (int or str): A condition id or a cell label.
 
         Returns:
-            dict[str, str]: Level of each factor.
+            frozenset[str]: Factors present in the cell.
 
         Raises:
             ValueError: If ``cell`` does not designate a fitted cell.
         """
-        if isinstance(cell, dict):
-            levels = {name: str(cell.get(name)) for name in self.factor_names}
-            if levels not in self.cell_levels:
-                levels = None
-        elif isinstance(cell, str):
+        if isinstance(cell, str):
             labels = self.cells
-            levels = self.cell_levels[labels.index(cell)] if cell in labels else None
-        else:
-            levels = self.condition_levels.get(int(cell))
-            if levels is not None and levels not in self.cell_levels:
-                levels = None
-        if levels is None:
-            raise ValueError(f"{cell!r} is not one of the fitted cells {self.cells}.")
-        return dict(levels)
+            if cell in labels:
+                return self.cell_factors[labels.index(cell)]
+        elif int(cell) in self.condition_factors:
+            return self.condition_factors[int(cell)]
+        raise ValueError(f"{cell!r} is not one of the fitted cells {self.cells}.")
 
+    def restrict(self, condition_ids: list[int]) -> "GenotypeCoding":
+        """
+        Return the coding of a subset of the conditions.
 
-def _check_unique_labels(coding: GenotypeCoding) -> None:
-    """
-    Check that distinct effects and distinct cells get distinct display labels.
+        Parameters:
+            condition_ids (list[int]): Coded condition ids to keep.
 
-    Parameters:
-        coding (GenotypeCoding): Coding to check.
+        Returns:
+            GenotypeCoding: Coding of those conditions, with the effects and cells
+                they inform.
 
-    Raises:
-        ValueError: If two effects or two cells share a label.
-    """
-    for kind, items, labels in (
-        ("effects", coding.effects, coding.effect_names),
-        ("cells", coding.cell_levels, coding.cells),
-    ):
-        first_of = {}
-        for item, label in zip(items, labels):
-            if label in first_of:
-                raise ValueError(
-                    f"The genotype {kind} {first_of[label]!r} and {item!r} would both "
-                    f"be labelled {label!r}; rename a factor or level so that their "
-                    "labels differ."
-                )
-            first_of[label] = item
+        Raises:
+            ValueError: If no kept condition is in the reference cell.
+        """
+        coding = GenotypeCoding(
+            self.factor_names,
+            {int(c): self.condition_factors[int(c)] for c in condition_ids},
+        )
+        coding._check_reference()
+        return coding
+
+    def _check_reference(self) -> None:
+        if frozenset() not in self.condition_factors.values():
+            raise ValueError(
+                "No modelled condition lacks every genotype factor, so there is no "
+                f"reference cell; conditions are coded as {self.condition_factors}."
+            )
 
 
 def build_genotype_coding(
-    condition_ids: list[int],
-    factors: dict[int, dict[str, str]] | None = None,
-    reference: dict[str, str] | None = None,
-    reference_condition: int | None = None,
+    genotype: GenotypeSpec,
+    conditions: list[int],
+    conditions_struct: list | None = None,
 ) -> GenotypeCoding:
     """
-    Build treatment-coded main effects and all their interactions for the given conditions.
+    Build treatment-coded main effects and all their interactions from +/− genotype factors.
 
-    Without ``factors``, the condition id is used as a single factor named
-    ``"condition"`` with ``reference_condition`` as its baseline. Interaction
-    columns whose cell combination does not occur among ``condition_ids`` are
-    dropped, since no data inform them.
+    The genotype is given like a ``condition_table`` of box plots: one entry per
+    factor telling which conditions have it. The reference cell is the condition
+    lacking every factor.
 
     Parameters:
-        condition_ids (list[int]): Conditions that will be modelled.
-        factors (dict[int, dict[str, str]] or None): Factor levels of each
-            condition, e.g. ``{4: {"yap1": "abt7", "tir": "none"}}``.
-            (default: None)
-        reference (dict[str, str] or None): Reference level of each factor;
-            required with ``factors``. (default: None)
-        reference_condition (int or None): Baseline condition when ``factors`` is
-            ``None``. (default: None)
+        genotype (dict): Maps each factor name (e.g. ``"raga-1:AID"``) to its
+            entries, given as a list of booleans with one entry per condition in
+            ``conditions``, a dict mapping condition ids to booleans (missing
+            conditions lack the factor), or a callable taking a condition dict and
+            returning whether it has the factor, e.g.
+            ``lambda c: "raga-1:AID" in c["description"]``.
+        conditions (list[int]): Conditions that will be modelled.
+        conditions_struct (list or None): Condition dicts indexed by condition id;
+            required for callable entries. (default: None)
 
     Returns:
         GenotypeCoding: The coding.
 
     Raises:
-        ValueError: If the reference is missing, a condition is not coded or
-            lacks a factor, no condition sits in the reference cell, or two
-            distinct effects or cells would get the same label.
+        ValueError: If a factor's entries are invalid or no condition lacks every
+            factor.
     """
-    condition_ids = [int(c) for c in condition_ids]
-    if factors is None:
-        if reference_condition is None:
-            raise ValueError(
-                "Pass either `factors` and `reference`, or `reference_condition`."
-            )
-        if reference_condition not in condition_ids:
-            raise ValueError(
-                f"Reference condition {reference_condition} is not among the "
-                f"modelled conditions {condition_ids}."
-            )
-        factors = {c: {SINGLE_FACTOR_NAME: str(c)} for c in condition_ids}
-        reference = {SINGLE_FACTOR_NAME: str(reference_condition)}
-    elif reference is None:
-        raise ValueError("`reference` must name the reference level of each factor.")
-
-    factor_names = list(reference)
-    uncoded = [c for c in condition_ids if c not in factors]
-    if uncoded:
-        raise ValueError(f"Conditions {uncoded} have no entry in `factors`.")
-    condition_levels = {}
-    for c in condition_ids:
-        if set(factors[c]) != set(factor_names):
-            raise ValueError(
-                f"Condition {c} is coded with factors {sorted(factors[c])}, "
-                f"expected {sorted(factor_names)}."
-            )
-        condition_levels[c] = {name: str(factors[c][name]) for name in factor_names}
-    reference = {name: str(level) for name, level in reference.items()}
-
-    if not any(lv == reference for lv in condition_levels.values()):
-        raise ValueError(
-            f"No modelled condition is in the reference cell {reference}; "
-            f"conditions are coded as {condition_levels}."
-        )
-
-    levels = {
-        name: [reference[name]]
-        + sorted({lv[name] for lv in condition_levels.values()} - {reference[name]})
-        for name in factor_names
-    }
-
-    effects, cell_levels = _derive_effects_and_cells(
-        factor_names, reference, levels, condition_levels
-    )
     coding = GenotypeCoding(
-        factor_names=factor_names,
-        reference=reference,
-        levels=levels,
-        condition_levels=condition_levels,
-        effects=effects,
-        cell_levels=cell_levels,
+        list(genotype), _condition_factors(genotype, conditions, conditions_struct)
     )
-    _check_unique_labels(coding)
+    coding._check_reference()
 
+    condition_ids = list(coding.condition_factors)
     cell_design = coding.design_matrix(condition_ids).drop_duplicates().to_numpy()
     cell_design = np.column_stack([np.ones(len(cell_design)), cell_design])
     if np.linalg.matrix_rank(cell_design) < cell_design.shape[1]:
@@ -1032,8 +967,8 @@ class ProportionModelResult:
         linearity_threshold (float or None): Misfit threshold, as a fraction,
             used by ``reference_shape="auto"``. (default: None)
         provenance (dict or None): Data, settings and software that produced
-            the fit, set by ``fit_proportion_model``; JSON-compatible. ``None``
-            for results pickled before provenance was recorded. (default: None)
+            the fit, set by ``fit_proportion_model``; JSON-compatible.
+            (default: None)
     """
 
     idata: DataTree
@@ -1055,20 +990,6 @@ class ProportionModelResult:
 
     def __post_init__(self) -> None:
         self.table = _add_timepoint_columns(self.table)
-
-    def __setstate__(self, state: dict) -> None:
-        # results pickled before timepoints and provenance existed
-        state.setdefault("provenance", None)
-        by_percentage = state["table"].attrs.get("sampling") == "percentages"
-        for name in ("table", "linear_misfit", "spline_misfit"):
-            if state.get(name) is not None:
-                state[name] = _add_timepoint_columns(state[name])
-                # results pickled before molt percentages were labelled "Mk"
-                if by_percentage and "timepoint" in state[name].columns:
-                    state[name] = state[name].assign(
-                        timepoint_label=state[name]["timepoint"].map(_timepoint_label)
-                    )
-        self.__dict__.update(state)
 
     @property
     def sampling(self) -> str:
@@ -1142,33 +1063,8 @@ class ProportionModelResult:
         row = self.timepoints().set_index("timepoint").loc[timepoint]
         return row["molt"] if self.sampling == "ecdysis" else row["timepoint_label"]
 
-    def _check_coding(self) -> None:
-        """
-        Check that the coding's effects and cells are those the posterior was sampled with.
-
-        Raises:
-            ValueError: If they differ, e.g. for a result pickled by a version
-                that dropped the effects of levels containing ``":"``.
-        """
-        posterior = self.idata["posterior"]
-        for dim, labels in (
-            ("effect", self.coding.effect_names),
-            ("cell", self.coding.cells),
-        ):
-            if dim not in posterior.coords:
-                continue
-            fitted = [str(v) for v in posterior.coords[dim].values]
-            if fitted != labels:
-                raise ValueError(
-                    f"The genotype coding has {dim}s {labels} but the model was "
-                    f"fitted with {dim}s {fitted}. The model was fitted with a "
-                    "version of align_toolbox that dropped effects of factor or "
-                    "level names containing ':' and must be refitted."
-                )
-
     def _draws(self, name: str, index: np.ndarray | None = None) -> np.ndarray:
         """Posterior draws of ``name`` with chains and draws flattened to axis 0, optionally subset by ``index``."""
-        self._check_coding()
         values = self.idata["posterior"][name].values
         values = values.reshape(-1, *values.shape[2:])
         return values if index is None else values[index]
@@ -1286,7 +1182,7 @@ class ProportionModelResult:
         return summary
 
     def group_offset_curve(
-        self, cell: int | str | dict[str, str], log_x_grid: np.ndarray
+        self, cell: int | str, log_x_grid: np.ndarray
     ) -> pd.DataFrame:
         """
         Compute the size-matched log-ratio offset of a genotype cell relative to the reference cell.
@@ -1296,8 +1192,7 @@ class ProportionModelResult:
         Genotype effects are linear even when the reference curve is a spline.
 
         Parameters:
-            cell (int, str or dict[str, str]): A condition id, a cell label, or
-                the factor levels of the cell.
+            cell (int or str): A condition id or a cell label.
             log_x_grid (np.ndarray): Natural-log X values of shape ``(n_points,)``.
 
         Returns:
@@ -2135,9 +2030,7 @@ class ProportionModelResult:
 
     def timepoint_dispersion_tests(
         self,
-        comparisons: (
-            list[tuple[int | str | dict[str, str], int | str | dict[str, str]]] | None
-        ) = None,
+        comparisons: list[tuple[int | str, int | str]] | None = None,
         family: Literal["all", "comparison"] = "all",
         n_draws: int | None = None,
     ) -> pd.DataFrame:
@@ -2157,7 +2050,7 @@ class ProportionModelResult:
 
         Parameters:
             comparisons (list[tuple] or None): Pairs ``(cell_a, cell_b)``, each a
-                condition id, cell label or dict of factor levels; ``None``
+                condition id or cell label; ``None``
                 compares each non-reference cell with the reference cell.
                 (default: None)
             family (str): ``"all"`` adjusts over every comparison × timepoint of
@@ -2596,16 +2489,17 @@ def fit_provenance(table: pd.DataFrame, fit_arguments: dict) -> dict:
     Parameters:
         table (pd.DataFrame): Table the model is fitted on, from
             ``build_proportion_table``.
-        fit_arguments (dict): Every argument of ``fit_proportion_model`` but the
-            table.
+        fit_arguments (dict): The arguments of ``fit_proportion_model`` but the
+            table and ``conditions_struct``, with ``genotype`` resolved to the
+            factors of each condition.
 
     Returns:
         dict: JSON-compatible record with ``sampling``, ``percentages``,
             ``column_x``, ``column_y``, ``conditions``, ``remove_hatch``,
             ``lmbda``, ``medfilt_window`` and ``bspline_order`` (from
             ``table.attrs``, ``None`` when absent),
-            ``condition_ids``, the coding inputs ``factors``, ``reference`` and
-            ``reference_condition``, ``fit_arguments``, ``priors`` (the prior
+            ``condition_ids``, ``genotype`` (the factors of each modelled
+            condition), ``fit_arguments``, ``priors`` (the prior
             constants of the model), ``data_hash`` (``table_data_hash``),
             ``align_toolbox_version``, ``git_commit`` (``None`` outside a git
             checkout) and ``created`` (UTC, ISO 8601).
@@ -2623,9 +2517,7 @@ def fit_provenance(table: pd.DataFrame, fit_arguments: dict) -> dict:
             "medfilt_window": attrs.get("medfilt_window"),
             "bspline_order": attrs.get("bspline_order"),
             "condition_ids": sorted(int(c) for c in table["condition_id"].unique()),
-            "factors": fit_arguments.get("factors"),
-            "reference": fit_arguments.get("reference"),
-            "reference_condition": fit_arguments.get("reference_condition"),
+            "genotype": fit_arguments.get("genotype"),
             "fit_arguments": fit_arguments,
             "priors": {
                 "intercept_sd": INTERCEPT_PRIOR_SD,
@@ -2656,11 +2548,64 @@ def _with_provenance(
     return result
 
 
+def table_genotype_coding(
+    table: pd.DataFrame, genotype: GenotypeSpec, conditions_struct: list | None = None
+) -> GenotypeCoding:
+    """
+    Build the genotype coding of the conditions present in a proportion table.
+
+    Parameters:
+        table (pd.DataFrame): Output of ``build_proportion_table``.
+        genotype (dict): Genotype spec; see ``build_genotype_coding``. A list has
+            one entry per condition of ``table.attrs["conditions"]``.
+        conditions_struct (list or None): Condition dicts indexed by condition
+            id; required for callable entries. (default: None)
+
+    Returns:
+        GenotypeCoding: Coding of the conditions in ``table``.
+
+    Raises:
+        ValueError: If the genotype is invalid or no condition in ``table`` lacks
+            every factor.
+    """
+    present = sorted(int(c) for c in table["condition_id"].unique())
+    conditions = table.attrs.get("conditions", present)
+    return build_genotype_coding(genotype, conditions, conditions_struct).restrict(
+        present
+    )
+
+
+def recorded_fit_arguments(arguments: dict, coding: GenotypeCoding) -> dict:
+    """
+    Return the arguments of ``fit_proportion_model`` as provenance and cache keys record them.
+
+    The table and ``conditions_struct`` are left out and ``genotype`` is replaced
+    by the factors of each modelled condition, so that a genotype given with
+    callables is recorded by what it resolved to.
+
+    Parameters:
+        arguments (dict): Arguments of ``fit_proportion_model`` by name.
+        coding (GenotypeCoding): Coding the genotype resolved to.
+
+    Returns:
+        dict: The recorded arguments.
+    """
+    recorded = {
+        name: value
+        for name, value in arguments.items()
+        if name not in ("table", "conditions_struct")
+    }
+    recorded["genotype"] = {
+        c: list(coding.ordered(factors))
+        for c, factors in coding.condition_factors.items()
+    }
+    return recorded
+
+
 def fit_proportion_model(
     table: pd.DataFrame,
-    factors: dict[int, dict[str, str]] | None = None,
-    reference: dict[str, str] | None = None,
-    reference_condition: int | None = None,
+    genotype: GenotypeSpec,
+    conditions_struct: list | None = None,
     likelihood: Literal["normal", "student_t"] = "normal",
     group_variances: bool = False,
     x_ref: float | None = None,
@@ -2712,12 +2657,12 @@ def fit_proportion_model(
 
     Parameters:
         table (pd.DataFrame): Output of ``build_proportion_table``.
-        factors (dict[int, dict[str, str]] or None): Factor levels of each
-            condition; see ``build_genotype_coding``. (default: None)
-        reference (dict[str, str] or None): Reference level of each factor.
-            (default: None)
-        reference_condition (int or None): Baseline condition when ``factors`` is
-            ``None``. (default: None)
+        genotype (dict): +/− genotype factors of the conditions, as for a
+            condition table; see ``build_genotype_coding``. A list has one entry
+            per condition of ``table.attrs["conditions"]``, the ``conditions``
+            given to ``build_proportion_table``.
+        conditions_struct (list or None): Condition dicts indexed by condition
+            id; required for callable genotype entries. (default: None)
         likelihood (str): ``"normal"`` or ``"student_t"``; the latter estimates
             ``nu`` with a ``Gamma(2, 0.1)`` prior. (default: "normal")
         group_variances (bool): If ``True``, ``tau`` and ``sigma`` are estimated
@@ -2756,7 +2701,7 @@ def fit_proportion_model(
             ``random_seed`` is not an int, the table is empty, the spline
             settings are invalid, or the genotype coding is invalid.
     """
-    fit_arguments = {name: value for name, value in locals().items() if name != "table"}
+    fit_arguments = dict(locals())
     if likelihood not in LIKELIHOODS:
         raise ValueError(
             f"Invalid likelihood {likelihood!r}; expected one of {LIKELIHOODS}."
@@ -2776,10 +2721,8 @@ def fit_proportion_model(
         raise ValueError("The table has no observations.")
     smooth_sd_rate = _smoothness_prior_rate(smooth_sd_prior_upper, smooth_sd_prior_prob)
 
-    condition_ids = sorted(int(c) for c in table["condition_id"].unique())
-    coding = build_genotype_coding(
-        condition_ids, factors, reference, reference_condition
-    )
+    coding = table_genotype_coding(table, genotype, conditions_struct)
+    fit_arguments = recorded_fit_arguments(fit_arguments, coding)
     is_reference = (
         table["condition_id"].map(coding.cell_of_condition) == coding.reference_cell
     ).to_numpy()
@@ -2870,8 +2813,7 @@ def fit_per_experiment(
         reference_shape (str): ``"linear"`` or ``"spline"``; ``"auto"`` is
             refused because it could pick different shapes per experiment.
         **fit_kwargs: Keyword arguments of ``fit_proportion_model``, which must
-            include ``random_seed`` and the genotype coding (``factors`` and
-            ``reference``, or ``reference_condition``).
+            include ``random_seed`` and ``genotype``.
 
     Returns:
         dict[str, ProportionModelResult]: Fit of each experiment, keyed by its
@@ -2886,11 +2828,8 @@ def fit_per_experiment(
             f"`reference_shape` must be 'linear' or 'spline', got {reference_shape!r}; "
             "'auto' could choose different shapes for different experiments."
         )
-    coding = build_genotype_coding(
-        sorted(int(c) for c in table["condition_id"].unique()),
-        fit_kwargs.get("factors"),
-        fit_kwargs.get("reference"),
-        fit_kwargs.get("reference_condition"),
+    coding = table_genotype_coding(
+        table, fit_kwargs.get("genotype"), fit_kwargs.get("conditions_struct")
     )
     row_cells = table["condition_id"].map(coding.cell_of_condition).to_numpy()
     is_reference = row_cells == coding.reference_cell

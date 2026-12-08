@@ -12,16 +12,13 @@ from tests.data_analysis.proportion_simulation import simulate_series_proportion
 COLUMNS = ("volume_at_ecdysis", "pharynx_volume_at_ecdysis")
 SERIES_COLUMNS = ("volume", "pharynx_volume")
 PERCENTAGES = [0.1, 0.25, 0.6]
-FIT_KWARGS = {"reference_condition": 0, "random_seed": 1, "draws": 10}
+FIT_KWARGS = {"genotype": {"mutant": {1: True}}, "random_seed": 1, "draws": 10}
 
 
 def _fake_result(table, **kwargs):
     """A result with a one-draw posterior and the provenance a real fit records."""
-    coding = pmod.build_genotype_coding(
-        sorted(int(c) for c in table["condition_id"].unique()),
-        kwargs.get("factors"),
-        kwargs.get("reference"),
-        kwargs.get("reference_condition"),
+    coding = pmod.table_genotype_coding(
+        table, kwargs["genotype"], kwargs.get("conditions_struct")
     )
     posterior = Dataset(
         {"a": (("chain", "draw"), [[1.0]])}, coords={"chain": [0], "draw": [0]}
@@ -38,7 +35,9 @@ def _fake_result(table, **kwargs):
         group_variances=False,
         random_seed=kwargs["random_seed"],
     )
-    result.provenance = pmod.fit_provenance(table, kwargs)
+    result.provenance = pmod.fit_provenance(
+        table, pmod.recorded_fit_arguments(kwargs, coding)
+    )
     return result
 
 
@@ -86,6 +85,22 @@ def test_repeat_call_loads_without_fitting(tmp_path, fits, simulated_proportions
     # an argument left at its default and the same argument passed explicitly
     _ecdysis_fit(tmp_path, simulated_proportions, likelihood="normal")
     assert len(fits) == 1
+
+
+def test_genotypes_resolving_to_the_same_factors_hit_the_same_entry(
+    tmp_path, fits, simulated_proportions
+):
+    _ecdysis_fit(tmp_path, simulated_proportions)
+    # a new lambda each call, and a list, resolve to the same factors as the dict
+    for genotype in (
+        {"mutant": lambda c: c["condition_id"] == 1},
+        {"mutant": lambda c: c["condition_id"] == 1},
+        {"mutant": [False, True]},
+    ):
+        _ecdysis_fit(tmp_path, simulated_proportions, genotype=genotype)
+    assert len(fits) == 1
+    _ecdysis_fit(tmp_path, simulated_proportions, genotype={"other": {1: True}})
+    assert len(fits) == 2
 
 
 def test_reordered_or_duplicated_percentages_hit_the_same_entry(tmp_path, fits, series):
@@ -166,20 +181,6 @@ def test_entry_of_another_request_is_not_loaded(tmp_path, fits, simulated_propor
     assert result.random_seed == FIT_KWARGS["random_seed"]
 
 
-def test_old_result_without_provenance_in_cache_refits(
-    tmp_path, fits, simulated_proportions
-):
-    _ecdysis_fit(tmp_path, simulated_proportions)
-    pickle_path, _ = _only_entry(tmp_path)
-    old = pickle.loads(pickle_path.read_bytes())
-    del old.__dict__["provenance"]
-    pickle_path.write_bytes(pickle.dumps(old))
-    assert pickle.loads(pickle_path.read_bytes()).provenance is None
-    with pytest.warns(UserWarning, match="does not record"):
-        _ecdysis_fit(tmp_path, simulated_proportions)
-    assert len(fits) == 2
-
-
 def test_sidecar_matches_the_result_provenance(tmp_path, fits, series):
     result = _percentage_fit(tmp_path, series, likelihood="student_t")
     pickle_path, sidecar_path = _only_entry(tmp_path)
@@ -191,7 +192,7 @@ def test_sidecar_matches_the_result_provenance(tmp_path, fits, series):
     assert provenance["cache"]["request"]["medfilt_window"] == 5
     assert provenance["column_x"] == SERIES_COLUMNS[0]
     assert provenance["condition_ids"] == [0, 1]
-    assert provenance["reference_condition"] == 0
+    assert provenance["genotype"] == {"0": [], "1": ["mutant"]}
     assert provenance["fit_arguments"]["likelihood"] == "student_t"
     assert provenance["data_hash"] == pmod.table_data_hash(fits[0])
     # no temporary files left behind

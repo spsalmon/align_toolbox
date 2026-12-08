@@ -242,7 +242,7 @@ def fit_series_proportions():
     )
     return pmod.fit_proportion_model(
         table,
-        reference_condition=0,
+        genotype={f"c{c}": {c: True} for c in SERIES_CELLS if c != 0},
         group_variances=True,
         reference_shape="linear",
         draws=300,

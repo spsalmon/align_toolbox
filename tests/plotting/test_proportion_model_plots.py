@@ -19,17 +19,14 @@ from tests.data_analysis.proportion_simulation import (
     fit_series_proportions,
 )
 
-# 3 x 2 factorial; condition 1's worms are e^0.5 times bigger than the others'
-FACTORS = {
-    0: {"yap1": "WT", "tir": "none"},
-    1: {"yap1": "abt7", "tir": "none"},
-    2: {"yap1": "xyz", "tir": "none"},
-    3: {"yap1": "WT", "tir": "col-10"},
-    4: {"yap1": "abt7", "tir": "col-10"},
-    5: {"yap1": "xyz", "tir": "col-10"},
+# 3 x 2 factorial, conditions 0-5: reference, abt7, xyz, col-10, abt7 + col-10,
+# xyz + col-10; condition 1's worms are e^0.5 times bigger than the others'
+GENOTYPE = {
+    "abt7": [False, True, False, False, True, False],
+    "xyz": [False, False, True, False, False, True],
+    "col-10": [False, False, False, True, True, True],
 }
-REFERENCE = {"yap1": "WT", "tir": "none"}
-SHIFTED_CELL = "yap1=abt7, tir=none"
+SHIFTED_CELL = "abt7"
 LOG_X_SHIFT = {1: 0.5}
 MOLT_LOG_X = {1: 10.0, 2: 11.0, 3: 12.0, 4: 13.0}
 LOG_X_SD = 0.08
@@ -48,10 +45,10 @@ def _simulate_table(coding, rng):
     """Every worm at 4 molts, except worm 0 of each condition, which misses molt 2."""
     rows = []
     worm_effects = {}
-    for condition_id, levels in coding.condition_levels.items():
+    for condition_id, factors in coding.condition_factors.items():
         cell = coding.cell_of_condition(condition_id)
         k = coding.cells.index(cell)
-        d = coding.effect_vector(levels)
+        d = coding.effect_vector(factors)
         for worm in range(N_WORMS):
             worm_id = f"c{condition_id}_w{worm}"
             worm_effects[worm_id] = rng.normal(0, TAU[k])
@@ -94,10 +91,10 @@ def _simulate_table(coding, rng):
     return table, x_ref, worm_effects
 
 
-def _synthetic_result(factors, reference):
+def _synthetic_result():
     """A Student-t, group-variance, spline-reference fit built from synthetic draws."""
     rng = np.random.default_rng(0)
-    coding = pmod.build_genotype_coding(list(factors), factors, reference)
+    coding = pmod.build_genotype_coding(GENOTYPE, list(range(6)))
     table, x_ref, worm_effects = _simulate_table(coding, rng)
     reference_log_x = table.loc[table["condition_id"] == 0, "log_x"].to_numpy()
     basis = pmod._build_spline_basis(reference_log_x, x_ref, n_knots=4)
@@ -165,7 +162,7 @@ def _synthetic_result(factors, reference):
 
 @pytest.fixture(scope="module")
 def result():
-    return _synthetic_result(FACTORS, REFERENCE)
+    return _synthetic_result()
 
 
 def _model_tables(result):
@@ -194,7 +191,12 @@ def _calls(result, tables):
     return {
         "scaling": (lambda **kw: pmp.plot_proportion_scaling(result, **kw), 1),
         "offsets": (lambda **kw: pmp.plot_offset_curves(result, **kw), 1),
-        "interaction": (lambda **kw: pmp.plot_genotype_interaction(result, **kw), 1),
+        "interaction": (
+            lambda **kw: pmp.plot_genotype_interaction(
+                result, x_factor="col-10", line_factor="abt7", **kw
+            ),
+            1,
+        ),
         "variance": (
             lambda **kw: pmp.plot_variance_components(
                 result, show_repeatability=True, **kw
@@ -250,11 +252,21 @@ PLOTS = [
 
 
 def _with_gid(ax, prefix):
-    """Artists whose gid starts with ``prefix``, without error-bar whiskers and caps."""
+    """
+    Artists whose gid starts with ``prefix``, without error-bar whiskers and caps.
+
+    A prefix naming a cell, e.g. ``"offset|abt7"``, matches exactly, so that it
+    does not also match ``"offset|abt7 + col-10"``.
+    """
+    exact = "|" in prefix and not prefix.endswith("|")
     return [
         a
         for a in ax.get_children()
-        if (a.get_gid() or "").startswith(prefix)
+        if (
+            (a.get_gid() or "") == prefix
+            if exact
+            else (a.get_gid() or "").startswith(prefix)
+        )
         and not isinstance(a, LineCollection)
         and not (isinstance(a, Line2D) and a.get_marker() in ("|", "_"))
     ]
@@ -302,9 +314,11 @@ def test_series_counts_follow_the_design(result, tables):
     for line in _with_gid(ax, "offset_link|"):
         assert len(line.get_xdata()) == len(MOLT_LOG_X)
 
-    ax = pmp.plot_genotype_interaction(result).axes[0]
-    assert _gid_cells(ax, "line|") == {"WT", "abt7", "xyz"}
-    assert _gid_cells(ax, "offset|") == set(cells)
+    ax = pmp.plot_genotype_interaction(
+        result, x_factor="col-10", line_factor="abt7"
+    ).axes[0]
+    assert _gid_cells(ax, "line|") == set(pmp.SIGNS)
+    assert _gid_cells(ax, "offset|") == {"reference", "abt7", "col-10", "abt7 + col-10"}
 
     fig = pmp.plot_variance_components(result, show_repeatability=True)
     assert _gid_cells(fig.axes[0], "tau_ratio|") == set(mutants)
@@ -475,7 +489,12 @@ def test_a_cell_has_the_same_color_in_every_plot(result, tables):
     drawn = [
         _with_gid(pmp.plot_proportion_scaling(result).axes[0], f"molts|{cell}")[0],
         _with_gid(pmp.plot_offset_curves(result).axes[0], f"offset|{cell}")[0],
-        _with_gid(pmp.plot_genotype_interaction(result).axes[0], "line|abt7")[0],
+        _with_gid(
+            pmp.plot_genotype_interaction(
+                result, x_factor="col-10", line_factor="abt7"
+            ).axes[0],
+            f"line|{pmp.SIGNS[1]}",
+        )[0],
         _with_gid(pmp.plot_variance_components(result).axes[0], f"tau_ratio|{cell}")[0],
         _with_gid(
             pmp.plot_penetrance(result, penetrance=tables.penetrance).axes[0],
@@ -529,17 +548,22 @@ def test_custom_colors_reject_unknown_cells_and_wrong_lengths(result):
         pmp.plot_offset_curves(result, colors=["red", "blue"])
 
 
-def test_interaction_plot_requires_two_factors(result):
-    single = pmod.build_genotype_coding(list(FACTORS), reference_condition=0)
-    with pytest.raises(ValueError, match="two-factor"):
-        pmp.plot_genotype_interaction(replace(result, coding=single))
+def test_interaction_plot_needs_its_two_factors_named(result):
+    with pytest.raises(ValueError, match="x_factor"):
+        pmp.plot_genotype_interaction(result)
+    with pytest.raises(ValueError, match="absent"):
+        pmp.plot_genotype_interaction(result, x_factor="col-10", line_factor="tir")
 
 
 def test_interaction_plot_marks_extrapolated_cells_and_annotates(result):
     # at the reference's smallest molt the shifted genotype has no data
     log_x = MOLT_LOG_X[1] - 0.2
     ax = pmp.plot_genotype_interaction(
-        result, log_x=log_x, annotate_interaction=True
+        result,
+        log_x=log_x,
+        x_factor="col-10",
+        line_factor="abt7",
+        annotate_interaction=True,
     ).axes[0]
     offsets = result.cell_offsets(log_x=log_x).set_index("cell")
     for artist in _with_gid(ax, "offset|"):
@@ -548,9 +572,10 @@ def test_interaction_plot_marks_extrapolated_cells_and_annotates(result):
             within = offsets.loc[cell, "within_cell_range"]
             assert artist.get_marker() == ("o" if within else "D")
     assert not offsets.loc[SHIFTED_CELL, "within_cell_range"]
-    interactions = offsets.dropna(subset=["interaction_mean_percent"])
-    annotated = _gid_cells(ax, "interaction|")
-    assert annotated == set(interactions.index)
+    # only the cells without xyz are drawn
+    drawn = {"reference", "abt7", "col-10", "abt7 + col-10"}
+    assert _gid_cells(ax, "offset|") == drawn
+    assert _gid_cells(ax, "interaction|") == {"abt7 + col-10"}
     assert f"{np.exp(log_x):.3g}" in ax.get_title()
 
 
@@ -581,7 +606,7 @@ def test_forest_uses_percent_for_beta_and_raw_values_otherwise(result):
     np.testing.assert_allclose(np.sort(points.get_xdata()), np.sort(ratios["mean"]))
     assert ax.lines[0].get_xdata()[0] == 1
 
-    names = ["beta[yap1[abt7]]", "gamma[yap1[abt7]]"]
+    names = ["beta[abt7]", "gamma[abt7]"]
     ax = pmp.plot_effects_forest(result, parameters=names).axes[0]
     (points,) = _with_gid(ax, "effects")
     rows = summary.set_index("parameter").loc[names]
@@ -604,130 +629,13 @@ def test_molt_dispersion_brackets_show_holm_adjusted_p(result, tables):
         assert brackets == sorted(f"p = {p:.2g}" for p in tested["p_holm"])
 
 
-# NAMES WITH PUNCTUATION
-
-PUNCTUATED_FACTOR_NAMES = {"yap1": "yap-1 (allele; a:b)", "tir": "TIR: driver, line"}
-PUNCTUATED_LEVELS = {
-    "WT": "wild type",
-    # sorts like the plain names, so effects keep their order
-    "abt7": "abt7(yap-1); col-10:TIR",
-    "xyz": "unc-119(+), x:y",
-    "none": "no TIR",
-    "col-10": "col-10:TIR",
-}
-
-
-def _punctuate(levels):
-    return {
-        PUNCTUATED_FACTOR_NAMES[name]: PUNCTUATED_LEVELS[level]
-        for name, level in levels.items()
-    }
-
-
-@pytest.fixture(scope="module")
-def punctuated_result():
-    return _synthetic_result(
-        {c: _punctuate(levels) for c, levels in FACTORS.items()},
-        _punctuate(REFERENCE),
-    )
-
-
-@pytest.fixture(scope="module")
-def punctuated_tables(punctuated_result):
-    return _model_tables(punctuated_result)
-
-
-@pytest.mark.parametrize("name", PLOTS)
-def test_plot_works_with_punctuated_names(punctuated_result, punctuated_tables, name):
-    plot, n_axes = _calls(punctuated_result, punctuated_tables)[name]
-    fig = plot()
-    assert len([ax for ax in fig.axes if ax.axison]) == n_axes
-
-
-def test_punctuated_names_give_the_same_values_as_plain_names(
-    result, punctuated_result
-):
-    plain = result.cell_offsets()
-    punctuated = punctuated_result.cell_offsets()
-    assert punctuated["cell"].tolist() == punctuated_result.coding.cells
-    np.testing.assert_allclose(
-        punctuated["offset_mean"].to_numpy(), plain["offset_mean"].to_numpy()
-    )
-    np.testing.assert_allclose(
-        punctuated["interaction_mean"].to_numpy(),
-        plain["interaction_mean"].to_numpy(),
-    )
-
-
-def test_colors_and_labels_keyed_by_punctuated_cell_labels(punctuated_result):
-    coding = punctuated_result.coding
-    cell = coding.cell_of_condition(4)
-    fig = pmp.plot_offset_curves(
-        punctuated_result, colors={cell: "#ff0000"}, labels={cell: "double"}
-    )
-    ax = fig.axes[0]
-    line, *_ = _with_gid(ax, f"offset|{cell}")
-    assert to_rgba(line.get_color()) == to_rgba("#ff0000")
-    assert "double" in [t.get_text() for t in ax.get_legend().get_texts()]
-
-    fig = pmp.plot_proportion_scaling(
-        punctuated_result, cells=[cell, coding.reference_cell]
-    )
-    assert _gid_cells(fig.axes[0], "molts|") == {cell, coding.reference_cell}
-
-
-def test_interaction_plot_with_punctuated_factor_names(punctuated_result):
-    yap1, tir = PUNCTUATED_FACTOR_NAMES.values()
-    ax = pmp.plot_genotype_interaction(
-        punctuated_result, x_factor=yap1, line_factor=tir, annotate_interaction=True
-    ).axes[0]
-    assert _gid_cells(ax, "line|") == {"no TIR", "col-10:TIR"}
-    assert [t.get_text() for t in ax.get_xticklabels()] == [
-        PUNCTUATED_LEVELS[level] for level in ("WT", "abt7", "xyz")
-    ]
-    offsets = punctuated_result.cell_offsets().set_index("cell")
-    (line,) = _with_gid(ax, "line|col-10:TIR")
-    np.testing.assert_allclose(
-        line.get_ydata(),
-        [
-            offsets.loc[punctuated_result.coding.cell_of_condition(c)][
-                "offset_mean_percent"
-            ]
-            for c in (3, 4, 5)
-        ],
-    )
-    assert _gid_cells(ax, "interaction|") == {
-        punctuated_result.coding.cell_of_condition(c) for c in (4, 5)
-    }
-
-
-def test_molt_dispersion_with_punctuated_comparisons(punctuated_result):
-    coding = punctuated_result.coding
-    comparisons = [
-        (coding.cell_of_condition(4), coding.cell_of_condition(1)),
-        (_punctuate(FACTORS[2]), 0),
-    ]
-    fig = pmp.plot_molt_dispersion(
-        punctuated_result, comparisons=comparisons, show_swarm=False
-    )
-    legend = [text.get_text() for text in fig.legends[0].get_texts()]
-    assert legend == [coding.cell_of_condition(c) for c in (0, 1, 2, 4)]
-    tests = punctuated_result.molt_dispersion_tests(comparisons)
-    for ax, molt in zip(fig.axes, sorted(MOLT_LOG_X)):
-        tested = tests[(tests["molt"] == molt) & tests["p_holm"].notna()]
-        brackets = sorted(
-            t.get_text() for t in ax.texts if t.get_text().startswith("p =")
-        )
-        assert brackets == sorted(f"p = {p:.2g}" for p in tested["p_holm"])
-
-
-def test_effects_selected_by_exact_punctuated_names(punctuated_result):
-    summary = punctuated_result.summary()
+def test_effects_selected_by_exact_names(result):
+    summary = result.summary()
     names = [
         summary.loc[summary["kind"] == "gamma", "parameter"].iloc[-1],
         summary.loc[summary["kind"] == "beta", "parameter"].iloc[0],
     ]
-    ax = pmp.plot_effects_forest(punctuated_result, parameters=names).axes[0]
+    ax = pmp.plot_effects_forest(result, parameters=names).axes[0]
     assert [t.get_text() for t in ax.get_yticklabels()] == names
     (points,) = _with_gid(ax, "effects")
     rows = summary.set_index("parameter").loc[names]
@@ -735,9 +643,9 @@ def test_effects_selected_by_exact_punctuated_names(punctuated_result):
         points.get_xdata(), [rows["mean"].iloc[0], rows["mean_percent"].iloc[1]]
     )
 
-    experiments = {"E1": punctuated_result, "E2": punctuated_result}
+    experiments = {"E1": result, "E2": result}
     ax = pmp.plot_experiment_consistency(
-        experiments, parameters=names, pooled=punctuated_result
+        experiments, parameters=names, pooled=result
     ).axes[0]
     assert [t.get_text() for t in ax.get_yticklabels()] == names
     assert _gid_cells(ax, "pooled|") == set(names)

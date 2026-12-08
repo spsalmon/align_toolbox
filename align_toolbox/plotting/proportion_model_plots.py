@@ -19,7 +19,6 @@ from matplotlib.ticker import (
 from scipy.stats import gaussian_kde
 
 from align_toolbox.data_analysis.proportion_model import (
-    SINGLE_FACTOR_NAME,
     GenotypeCoding,
     ProportionModelResult,
     _add_timepoint_columns,
@@ -28,7 +27,13 @@ from align_toolbox.data_analysis.proportion_model import (
 
 from .boxplots import _plot_violinplot
 from .proportions import log_ratio_to_percentage
-from .utils_plotting import add_legend, create_fixed_ax_sized_fig, get_colors
+from .utils_plotting import (
+    CONDITION_TABLE_ABSENT,
+    CONDITION_TABLE_PRESENT,
+    add_legend,
+    create_fixed_ax_sized_fig,
+    get_colors,
+)
 
 DEFAULT_PALETTE = "colorblind"
 REFERENCE_COLOR = "grey"
@@ -51,19 +56,13 @@ RATIO_KINDS = ("tau_ratio", "sigma_ratio")
 EXPERIMENT_MARKERS = ("o", "s", "^", "D", "v", "P", "X", "<", ">")
 MISFIT_STYLES = {"line": ("o", "0.15"), "spline": ("s", "0.55")}
 REPLICATE_COLOR = "0.6"
+SIGNS = (CONDITION_TABLE_ABSENT, CONDITION_TABLE_PRESENT)
 
-CellSpec = int | str | dict[str, str]
+CellSpec = int | str
 TimepointSpec = int | float | str
 
 
 # SHARED HELPERS
-
-
-def _default_cell_label(coding: GenotypeCoding, cell: str) -> str:
-    """Display name of a cell: ``"Condition <id>"`` under single-factor coding, else the cell label."""
-    if coding.factor_names == [SINGLE_FACTOR_NAME]:
-        return f"Condition {coding.resolve_cell(cell)[SINGLE_FACTOR_NAME]}"
-    return cell
 
 
 def _values_by_cell(
@@ -137,7 +136,7 @@ def _cell_styles(
     color_of = {coding.reference_cell: REFERENCE_COLOR}
     color_of.update(zip(mutants, get_colors(mutants, None, DEFAULT_PALETTE)))
     color_of.update(_values_by_cell(coding, colors, "colors"))
-    label_of = {cell: _default_cell_label(coding, cell) for cell in coding.cells}
+    label_of = {cell: cell for cell in coding.cells}
     label_of.update(_values_by_cell(coding, labels, "labels"))
     return color_of, label_of
 
@@ -490,8 +489,8 @@ def plot_proportion_scaling(
 
     Parameters:
         result (ProportionModelResult): Fitted model.
-        cells (list or None): Cells to plot, as condition ids, cell labels or
-            factor-level dicts; ``None`` plots all. (default: None)
+        cells (list or None): Cells to plot, as condition ids or cell labels;
+            ``None`` plots all. (default: None)
         show_points (bool): Add the individual observations as faint points.
             (default: False)
         show_reference (bool): Draw the reference curve and its credible band.
@@ -644,8 +643,8 @@ def plot_offset_curves(
 
     Parameters:
         result (ProportionModelResult): Fitted model.
-        cells (list or None): Cells to plot, as condition ids, cell labels or
-            factor-level dicts; ``None`` plots all. The reference cell is the
+        cells (list or None): Cells to plot, as condition ids or cell labels;
+            ``None`` plots all. The reference cell is the
             line at 0. (default: None)
         markers (str or None): ``"observed"`` (``observed_offset``), ``"model"``
             (``model_offset``) or ``None`` for no markers. (default: "observed")
@@ -792,24 +791,24 @@ def plot_genotype_interaction(
     """
     Plot an interaction plot of the size-matched offsets of a two-factor design.
 
-    Offsets come from ``cell_offsets(log_x)``. The levels of ``x_factor`` are on
-    the x axis and each level of ``line_factor`` is a line, with points slightly
-    dodged. Dashed lines with hollow markers show ``expected``, the offset an
+    Offsets come from ``cell_offsets(log_x)``. ``x_factor`` absent (−) and
+    present (+) are on the x axis and ``line_factor`` absent and present are two
+    lines, with points slightly dodged; every other factor is absent from the
+    plotted cells. Dashed lines with hollow markers show ``expected``, the offset an
     additive model predicts from the main effects. Cells for which ``log_x`` is
     outside their own observed range are drawn as diamonds, since their offset
     at that size is extrapolated.
 
-    Each line takes the color of its cell at the reference level of
-    ``x_factor``, so it matches that genotype in the other plots.
+    Each line takes the color of its cell without ``x_factor``, so it matches that genotype in the other plots.
 
     Parameters:
-        result (ProportionModelResult): Fitted model with two-factor coding.
+        result (ProportionModelResult): Fitted model.
         log_x (float or None): Natural-log body size at which offsets are
             compared; ``None`` uses ``x_ref``. (default: None)
         x_factor (str or None): Factor on the x axis; ``None`` uses the second
-            factor. (default: None)
+            factor of a two-factor coding. (default: None)
         line_factor (str or None): Factor drawn as lines; ``None`` uses the first
-            factor. (default: None)
+            factor of a two-factor coding. (default: None)
         annotate_interaction (bool): Write each interaction in percent with its
             interval next to its point. (default: False)
         n_draws (int or None): Posterior draws used by ``cell_offsets``; ``None``
@@ -835,43 +834,48 @@ def plot_genotype_interaction(
         matplotlib.figure.Figure: The figure holding the plot.
 
     Raises:
-        ValueError: If the coding does not have exactly two factors, or
-            ``x_factor`` and ``line_factor`` are not its two distinct factors.
+        ValueError: If a factor is not named and the coding does not have
+            exactly two factors, or ``x_factor`` and ``line_factor`` are not two
+            distinct factors of the coding.
     """
     coding = result.coding
-    if len(coding.factor_names) != 2:
-        raise ValueError(
-            "The interaction plot needs a two-factor coding; the fit has factors "
-            f"{coding.factor_names}."
-        )
-    x_factor = coding.factor_names[1] if x_factor is None else x_factor
-    line_factor = coding.factor_names[0] if line_factor is None else line_factor
-    if {x_factor, line_factor} != set(coding.factor_names):
+    if x_factor is None or line_factor is None:
+        if len(coding.factor_names) != 2:
+            raise ValueError(
+                "Name `x_factor` and `line_factor`: the fit has factors "
+                f"{coding.factor_names}, not two."
+            )
+        x_factor = coding.factor_names[1] if x_factor is None else x_factor
+        line_factor = coding.factor_names[0] if line_factor is None else line_factor
+    if x_factor == line_factor or not {x_factor, line_factor} <= set(
+        coding.factor_names
+    ):
         raise ValueError(
             f"`x_factor` ({x_factor!r}) and `line_factor` ({line_factor!r}) must be "
-            f"the two factors {coding.factor_names}."
+            f"two distinct factors of {coding.factor_names}; the others are absent "
+            "from the plotted cells."
         )
     color_of, label_of = _cell_styles(result, colors, labels)
     x_name, y_name = _measurement_names(result)
     fig, ax, owns_figure = _single_axes(ax, ax_size, default_size=(3.0, 3.0))
     offsets = result.cell_offsets(log_x=log_x, n_draws=n_draws).set_index("cell")
 
-    x_levels = coding.levels[x_factor]
-    line_levels = coding.levels[line_factor]
-    fallback_colors = get_colors(line_levels, None, DEFAULT_PALETTE)
-    dodge = 0.08 * (np.arange(len(line_levels)) - (len(line_levels) - 1) / 2)
+    def cell_of(has_line_factor: bool, has_x_factor: bool) -> str:
+        present = {line_factor} if has_line_factor else set()
+        return coding.cell_label(
+            frozenset(present | ({x_factor} if has_x_factor else set()))
+        )
+
+    fallback_colors = get_colors(SIGNS, None, DEFAULT_PALETTE)
+    dodge = (-0.04, 0.04)
 
     ax.axhline(0, color="0.5", linewidth=0.8, zorder=1)
-    for k, level in enumerate(line_levels):
-        anchor = coding.cell_label(
-            {line_factor: level, x_factor: coding.reference[x_factor]}
-        )
-        color = color_of.get(anchor, fallback_colors[k])
+    for k, level in enumerate(SIGNS):
+        color = color_of.get(cell_of(bool(k), False), fallback_colors[k])
         points = [
             (i + dodge[k], cell, offsets.loc[cell])
-            for i, x_level in enumerate(x_levels)
-            if (cell := coding.cell_label({line_factor: level, x_factor: x_level}))
-            in offsets.index
+            for i in range(len(SIGNS))
+            if (cell := cell_of(bool(k), bool(i))) in offsets.index
         ]
         if not points:
             continue
@@ -895,7 +899,7 @@ def plot_genotype_interaction(
             color=color,
             linewidth=2,
             zorder=3,
-            label=f"{line_factor}={level}",
+            label=f"{line_factor} {level}",
             gid=f"line|{level}",
         )
         for xi, cell, row in points:
@@ -933,8 +937,8 @@ def plot_genotype_interaction(
     if title is None:
         title = f"At {x_name} = {size:.3g}" + (" (x_ref)" if log_x is None else "")
     ax.set_title(title, fontsize="medium")
-    ax.set_xticks(range(len(x_levels)), x_levels)
-    ax.set_xlim(-0.5, len(x_levels) - 0.5)
+    ax.set_xticks(range(len(SIGNS)), SIGNS)
+    ax.set_xlim(-0.5, len(SIGNS) - 0.5)
     ax.set_xlabel(x_factor if x_label is None else x_label)
     ax.set_ylabel(
         f"Size-matched {y_name} offset (%, {INTERVAL_LABEL})"
@@ -970,8 +974,8 @@ def plot_variance_components(
 
     Parameters:
         result (ProportionModelResult): Model fitted with ``group_variances=True``.
-        cells (list or None): Cells to plot, as condition ids, cell labels or
-            factor-level dicts; ``None`` plots all. (default: None)
+        cells (list or None): Cells to plot, as condition ids or cell labels;
+            ``None`` plots all. (default: None)
         show_repeatability (bool): Add the repeatability panel. (default: False)
         colors (dict, list or None): Cell colors keyed by condition id or cell
             label, or one per cell in ``coding.cells`` order. (default: None)
@@ -1107,8 +1111,8 @@ def plot_individual_consistency(
         relative_to (str): ``"own"`` (residual around the genotype's curve) or
             ``"reference"`` (deviation from the reference curve).
             (default: "own")
-        cells (list or None): Cells to plot, as condition ids, cell labels or
-            factor-level dicts; ``None`` plots all. (default: None)
+        cells (list or None): Cells to plot, as condition ids or cell labels;
+            ``None`` plots all. (default: None)
         n_draws (int or None): Posterior draws used by ``worm_deviations``;
             ``None`` uses all. (default: None)
         ncols (int or None): Panel columns of a new figure. (default: None)
@@ -1238,8 +1242,8 @@ def plot_penetrance(
     Parameters:
         result (ProportionModelResult): Fitted model.
         prob (float): Probability mass of the reference interval. (default: 0.95)
-        cells (list or None): Cells to plot, as condition ids, cell labels or
-            factor-level dicts; ``None`` plots all. (default: None)
+        cells (list or None): Cells to plot, as condition ids or cell labels;
+            ``None`` plots all. (default: None)
         split_direction (bool): Stack the fractions below and above instead of
             one bar of the total. (default: True)
         penetrance (pd.DataFrame or None): Precomputed ``penetrance(prob)``
@@ -1617,8 +1621,8 @@ def plot_posterior_predictive_check(
         kind (str): ``"ecdf"`` or ``"density"``. (default: "ecdf")
         n_draws (int or None): Posterior draws simulated, and at most this many
             replicates drawn; ``None`` uses all. (default: 100)
-        cells (list or None): Cells to plot, as condition ids, cell labels or
-            factor-level dicts; ``None`` plots all. (default: None)
+        cells (list or None): Cells to plot, as condition ids or cell labels;
+            ``None`` plots all. (default: None)
         residuals (tuple or None): Precomputed ``(replicated, observed)`` from
             ``posterior_predictive_residuals``; ``None`` computes them.
             (default: None)

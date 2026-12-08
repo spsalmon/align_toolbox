@@ -16,7 +16,9 @@ from align_toolbox.data_analysis.proportion_model import (
     fit_per_experiment,
     fit_proportion_model,
     fit_provenance,
+    recorded_fit_arguments,
     table_data_hash,
+    table_genotype_coding,
     to_json_compatible,
 )
 
@@ -28,7 +30,7 @@ __all__ = [
 ]
 
 # bump when the key, the pickled objects or the sidecar change incompatibly
-CACHE_FORMAT_VERSION = 2
+CACHE_FORMAT_VERSION = 3
 # arguments that change how sampling runs, not what it produces
 UNKEYED_FIT_ARGUMENTS = ("progressbar", "cores")
 KINDS = {"joint": "proportion_model", "per_experiment": "per_experiment"}
@@ -68,11 +70,14 @@ class PerExperimentFits(dict):
         self.provenance = provenance
 
 
-def _fit_arguments(fit_kwargs: dict, reference_shape: str | None = None) -> dict:
+def _fit_arguments(
+    table: pd.DataFrame, fit_kwargs: dict, reference_shape: str | None = None
+) -> dict:
     """
-    Every argument of ``fit_proportion_model`` but the table, defaults filled in.
+    The arguments of ``fit_proportion_model``, defaults filled in, as ``recorded_fit_arguments`` records them.
 
     Parameters:
+        table (pd.DataFrame): Table the model is fitted on.
         fit_kwargs (dict): Keyword arguments for ``fit_proportion_model``.
         reference_shape (str or None): Reference shape passed separately, for
             per-experiment fits. (default: None)
@@ -82,13 +87,17 @@ def _fit_arguments(fit_kwargs: dict, reference_shape: str | None = None) -> dict
 
     Raises:
         TypeError: If ``fit_kwargs`` holds an argument ``fit_proportion_model``
-            does not take, or lacks ``random_seed``.
+            does not take, or lacks ``random_seed`` or ``genotype``.
     """
     if reference_shape is not None:
         fit_kwargs = {**fit_kwargs, "reference_shape": reference_shape}
     bound = _FIT_SIGNATURE.bind(None, **fit_kwargs)
     bound.apply_defaults()
-    return {name: value for name, value in bound.arguments.items() if name != "table"}
+    arguments = bound.arguments
+    coding = table_genotype_coding(
+        table, arguments["genotype"], arguments["conditions_struct"]
+    )
+    return recorded_fit_arguments(arguments, coding)
 
 
 def _request(table: pd.DataFrame, kind: str, fit_arguments: dict) -> dict:
@@ -244,7 +253,8 @@ def fit_or_load_proportion_model(
         medfilt_window (int): Passed to ``build_proportion_table``. (default: 5)
         bspline_order (int): Passed to ``build_proportion_table``. (default: 3)
         **fit_kwargs: Keyword arguments of ``fit_proportion_model``, including
-            ``random_seed`` and the genotype coding.
+            ``random_seed`` and ``genotype``; ``conditions_struct`` defaults to
+            the one above, for callable genotype entries.
 
     Returns:
         ProportionModelResult: The fit, whose ``provenance`` has a ``"cache"``
@@ -267,7 +277,8 @@ def fit_or_load_proportion_model(
         medfilt_window=medfilt_window,
         bspline_order=bspline_order,
     )
-    request = _request(table, "joint", _fit_arguments(fit_kwargs))
+    fit_kwargs.setdefault("conditions_struct", conditions_struct)
+    request = _request(table, "joint", _fit_arguments(table, fit_kwargs))
     key = _cache_key(request)
     pickle_path, sidecar_path = _entry_paths(cache_dir, "joint", key)
 
@@ -325,7 +336,8 @@ def fit_or_load_per_experiment(
         medfilt_window (int): Passed to ``build_proportion_table``. (default: 5)
         bspline_order (int): Passed to ``build_proportion_table``. (default: 3)
         **fit_kwargs: Keyword arguments of ``fit_proportion_model``, including
-            ``random_seed`` and the genotype coding.
+            ``random_seed`` and ``genotype``; ``conditions_struct`` defaults to
+            the one above, for callable genotype entries.
 
     Returns:
         PerExperimentFits: Fit of each experiment keyed by its label, with
@@ -348,7 +360,8 @@ def fit_or_load_per_experiment(
         medfilt_window=medfilt_window,
         bspline_order=bspline_order,
     )
-    fit_arguments = _fit_arguments(fit_kwargs, reference_shape)
+    fit_kwargs.setdefault("conditions_struct", conditions_struct)
+    fit_arguments = _fit_arguments(table, fit_kwargs, reference_shape)
     request = _request(table, "per_experiment", fit_arguments)
     key = _cache_key(request)
     pickle_path, sidecar_path = _entry_paths(cache_dir, "per_experiment", key)

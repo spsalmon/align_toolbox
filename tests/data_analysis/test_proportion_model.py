@@ -1,6 +1,3 @@
-import pickle
-from types import SimpleNamespace
-
 import numpy as np
 import pandas as pd
 import pymc as pm
@@ -30,13 +27,10 @@ from tests.data_analysis.proportion_simulation import (
 
 COLUMNS = ("volume_at_ecdysis", "pharynx_volume_at_ecdysis")
 ALLOMETRY_COLUMNS = ("length_at_ecdysis", "volume_at_ecdysis")
-FACTORS_2X2 = {
-    0: {"yap1": "WT", "tir": "none"},
-    1: {"yap1": "abt7", "tir": "none"},
-    2: {"yap1": "WT", "tir": "col-10"},
-    3: {"yap1": "abt7", "tir": "col-10"},
-}
-REFERENCE_2X2 = {"yap1": "WT", "tir": "none"}
+# conditions 0-3: reference, yap1, tir, yap1 + tir
+GENOTYPE_2X2 = {"yap1": [False, True, False, True], "tir": [False, False, True, True]}
+# one factor per condition, each compared with condition 0
+VS_REFERENCE = {f"c{c}": {c: True} for c in range(1, 10)}
 
 
 def _condition(condition_id, experiments, points, x, y):
@@ -109,24 +103,22 @@ def test_requested_condition_must_exist():
 
 
 def test_factorial_design_has_main_effects_and_interactions():
-    factors = {
-        i: {"yap1": yap1, "tir": tir}
-        for i, (yap1, tir) in enumerate(
-            (y, t) for y in ("WT", "abt7", "abt8") for t in ("none", "col-10")
-        )
+    # conditions: (none) (col-10) (abt7) (abt7, col-10) (abt8) (abt8, col-10)
+    genotype = {
+        "abt7": [False, False, True, True, False, False],
+        "abt8": [False, False, False, False, True, True],
+        "col-10": [False, True, False, True, False, True],
     }
-    coding = pmod.build_genotype_coding(
-        list(factors), factors, {"yap1": "WT", "tir": "none"}
-    )
-    design = coding.design_matrix(list(factors))
+    coding = pmod.build_genotype_coding(genotype, list(range(6)))
+    design = coding.design_matrix(list(range(6)))
+    # abt7 and abt8 never meet, so they have no interaction
     assert list(design.columns) == [
-        "yap1[abt7]",
-        "yap1[abt8]",
-        "tir[col-10]",
-        "yap1[abt7]:tir[col-10]",
-        "yap1[abt8]:tir[col-10]",
+        "abt7",
+        "abt8",
+        "col-10",
+        "abt7 × col-10",
+        "abt8 × col-10",
     ]
-    # rows: (WT,none) (WT,col-10) (abt7,none) (abt7,col-10) (abt8,none) (abt8,col-10)
     np.testing.assert_array_equal(
         design.to_numpy(),
         [
@@ -138,24 +130,58 @@ def test_factorial_design_has_main_effects_and_interactions():
             [0, 1, 1, 0, 1],
         ],
     )
-    assert coding.reference_cell == "yap1=WT, tir=none"
+    assert coding.cells == [
+        "reference",
+        "col-10",
+        "abt7",
+        "abt7 + col-10",
+        "abt8",
+        "abt8 + col-10",
+    ]
 
 
-def test_single_factor_coding_uses_reference_condition():
-    coding = pmod.build_genotype_coding([2, 0, 5], reference_condition=2)
-    assert coding.effect_names == ["condition[0]", "condition[5]"]
-    assert coding.reference_cell == "condition=2"
-    np.testing.assert_array_equal(coding.design_matrix([2]).to_numpy(), [[0, 0]])
+def test_genotype_entries_may_be_lists_dicts_or_callables():
+    conditions_struct = [{"description": d} for d in ("WT", "WT", "yap1", "WT")]
+    coding = pmod.build_genotype_coding(
+        {
+            "yap1": lambda c: c["description"] == "yap1",
+            "tir": {1: True},
+            "auxin": [False, False, False, True],
+        },
+        [0, 1, 2, 3],
+        conditions_struct,
+    )
+    assert [coding.cell_of_condition(c) for c in range(4)] == [
+        "reference",
+        "tir",
+        "yap1",
+        "auxin",
+    ]
 
 
-def test_uncoded_condition_raises():
-    with pytest.raises(ValueError, match=r"\[9\]"):
-        pmod.build_genotype_coding([0, 1, 9], FACTORS_2X2, REFERENCE_2X2)
+def test_list_entries_follow_the_given_condition_order():
+    coding = pmod.build_genotype_coding({"mutant": [True, False]}, [5, 2])
+    assert coding.cell_of_condition(5) == "mutant"
+    assert coding.cell_of_condition(2) == "reference"
+
+
+@pytest.mark.parametrize(
+    "genotype",
+    [{"mutant": [True]}, {"mutant": "yes"}, {"mutant": lambda c: True}],
+)
+def test_invalid_genotype_entries_raise(genotype):
+    with pytest.raises(ValueError, match="mutant"):
+        pmod.build_genotype_coding(genotype, [0, 1])
 
 
 def test_missing_reference_cell_raises():
     with pytest.raises(ValueError, match="reference cell"):
-        pmod.build_genotype_coding([1, 2, 3], FACTORS_2X2, REFERENCE_2X2)
+        pmod.build_genotype_coding({"mutant": [True, True]}, [0, 1])
+
+
+def test_unidentified_effects_warn():
+    with pytest.warns(UserWarning, match="prior only"):
+        pmod.build_genotype_coding({"yap1": {3: True}, "tir": {3: True}}, [0, 3])
 
 
 # RESULT METHODS ON A HAND-BUILT POSTERIOR
@@ -223,7 +249,7 @@ def _reference_table(log_x_by_molt, bump_by_molt=None, condition_id=0):
 
 
 def test_group_offset_curve_combines_main_effects_and_interaction():
-    coding = pmod.build_genotype_coding(list(FACTORS_2X2), FACTORS_2X2, REFERENCE_2X2)
+    coding = pmod.build_genotype_coding(GENOTYPE_2X2, [0, 1, 2, 3])
     table = _reference_table({1: [1.0, 2.0]})
     beta = np.array([0.10, 0.20, -0.05])
     gamma = np.array([0.01, 0.02, 0.03])
@@ -240,20 +266,18 @@ def test_group_offset_curve_combines_main_effects_and_interaction():
         x_ref=2.0,
     )
     grid = np.array([1.0, 2.0, 4.0])
-    double_mutant = result.group_offset_curve({"yap1": "abt7", "tir": "col-10"}, grid)
+    double_mutant = result.group_offset_curve("yap1 + tir", grid)
     np.testing.assert_allclose(double_mutant["mean"], 0.25 + 0.06 * (grid - 2.0))
     assert (double_mutant["lower"] < double_mutant["mean"]).all()
     single_mutant = result.group_offset_curve(1, grid)
     np.testing.assert_allclose(single_mutant["mean"], 0.10 + 0.01 * (grid - 2.0))
-    np.testing.assert_allclose(
-        result.group_offset_curve("yap1=WT, tir=none", grid)["mean"], 0
-    )
+    np.testing.assert_allclose(result.group_offset_curve("reference", grid)["mean"], 0)
     with pytest.raises(ValueError, match="fitted cells"):
-        result.group_offset_curve({"yap1": "abt9", "tir": "none"}, grid)
+        result.group_offset_curve("yap1 + auxin", grid)
 
 
 def test_support_flags_label_gaps_and_out_of_range_values():
-    coding = pmod.build_genotype_coding([0, 1], reference_condition=0)
+    coding = pmod.build_genotype_coding(VS_REFERENCE, [0, 1])
     reference = _reference_table({1: [1.0, 1.2], 2: [2.0, 2.2]})
     other = pd.DataFrame(
         {
@@ -272,7 +296,7 @@ def test_support_flags_label_gaps_and_out_of_range_values():
 
 
 def test_reference_residuals_by_molt_recover_curvature():
-    coding = pmod.build_genotype_coding([0], reference_condition=0)
+    coding = pmod.build_genotype_coding(VS_REFERENCE, [0])
     bumps = {1: 0.0, 2: np.log(1.05), 3: -np.log(1.02)}
     table = _reference_table(
         {1: [1.0, 1.1], 2: [2.0, 2.1], 3: [3.0, 3.1]}, bump_by_molt=bumps
@@ -303,7 +327,7 @@ def test_reference_residuals_by_molt_recover_curvature():
 
 
 def test_reference_residuals_do_not_depend_on_worm_effects():
-    coding = pmod.build_genotype_coding([0], reference_condition=0)
+    coding = pmod.build_genotype_coding(VS_REFERENCE, [0])
     # molt 2 has only worm w0, so its intercept could absorb the molt-2 misfit
     table = _reference_table({1: [1.0, 1.1], 2: [2.0]}, bump_by_molt={2: 0.04})
     worm_effect = np.array([[0.01, 0.04], [-0.02, 0.03]])
@@ -326,7 +350,7 @@ def test_reference_residuals_do_not_depend_on_worm_effects():
 
 
 def test_residuals_use_each_genotype_curve_without_worm_effects():
-    coding = pmod.build_genotype_coding([0, 1], reference_condition=0)
+    coding = pmod.build_genotype_coding(VS_REFERENCE, [0, 1])
     worm_offset = {"w0": 0.02, "w1": -0.01, "m0": 0.03, "m1": -0.04}
     reference = _reference_table({1: [1.0, 1.1], 2: [2.0, 2.1]})
     mutant = reference.assign(
@@ -365,7 +389,7 @@ def test_residuals_use_each_genotype_curve_without_worm_effects():
 
 
 def test_reference_predictive_interval_matches_residual_spread():
-    coding = pmod.build_genotype_coding([0], reference_condition=0)
+    coding = pmod.build_genotype_coding(VS_REFERENCE, [0])
     table = _reference_table({1: [1.0, 2.0]})
     n_draws = 40_000
     result = _result(
@@ -389,7 +413,7 @@ def test_reference_predictive_interval_matches_residual_spread():
 
 
 def test_summary_converts_beta_to_percent_and_reports_variance_ratios():
-    coding = pmod.build_genotype_coding([0, 1], reference_condition=0)
+    coding = pmod.build_genotype_coding(VS_REFERENCE, [0, 1])
     table = _reference_table({1: [1.0, 2.0]})
     result = _result(
         table,
@@ -406,16 +430,16 @@ def test_summary_converts_beta_to_percent_and_reports_variance_ratios():
         group_variances=True,
     )
     summary = result.summary().set_index("parameter")
-    assert summary.loc["beta[condition[1]]", "mean_percent"] == pytest.approx(10.0)
-    assert np.isnan(summary.loc["gamma[condition[1]]", "mean_percent"])
-    assert summary.loc["tau_ratio[condition=1]", "mean"] == pytest.approx(1.5)
+    assert summary.loc["beta[c1]", "mean_percent"] == pytest.approx(10.0)
+    assert np.isnan(summary.loc["gamma[c1]", "mean_percent"])
+    assert summary.loc["tau_ratio[c1]", "mean"] == pytest.approx(1.5)
     # ratios are taken per draw: (1 + 2) / 2, not 0.05 / 0.03
-    assert summary.loc["sigma_ratio[condition=1]", "mean"] == pytest.approx(1.5)
-    assert summary.loc["sigma[condition=1]", "mean"] == pytest.approx(0.05)
+    assert summary.loc["sigma_ratio[c1]", "mean"] == pytest.approx(1.5)
+    assert summary.loc["sigma[c1]", "mean"] == pytest.approx(0.05)
 
 
 def test_summary_reports_student_t_standard_deviation():
-    coding = pmod.build_genotype_coding([0], reference_condition=0)
+    coding = pmod.build_genotype_coding(VS_REFERENCE, [0])
     table = _reference_table({1: [1.0, 2.0]})
     posterior = {
         "a": ((), [1.0, 1.0, 1.0]),
@@ -469,7 +493,7 @@ def test_spline_basis_is_pure_curvature_inside_the_reference_range():
 
 
 def test_spline_reference_curve_extrapolates_linearly_at_the_boundary_slope():
-    coding = pmod.build_genotype_coding([0], reference_condition=0)
+    coding = pmod.build_genotype_coding(VS_REFERENCE, [0])
     table = _spline_reference_table()
     basis = pmod._build_spline_basis(table["log_x"], x_ref=1.6, n_knots=10)
     rng = np.random.default_rng(0)
@@ -564,7 +588,7 @@ def test_reference_curve_matches_the_fitted_curve_of_the_model(monkeypatch):
     monkeypatch.setattr(pmod.pm, "sample", fake_sample)
     result = pmod.fit_proportion_model(
         table,
-        reference_condition=0,
+        genotype=VS_REFERENCE,
         reference_shape="spline",
         draws=2,
         chains=2,
@@ -633,7 +657,7 @@ def recovery_fit(simulated_proportions):
     # the default chains/draws: 2 x 500 draws leaves the bulk ESS of `a` below 400
     return pmod.fit_proportion_model(
         table,
-        reference_condition=0,
+        genotype=VS_REFERENCE,
         likelihood="student_t",
         group_variances=True,
         x_ref=X0,
@@ -653,7 +677,7 @@ def test_fit_recovers_genotype_and_experiment_effects(recovery_fit):
         if condition_id == 0:
             continue
         for name in ("beta", "gamma"):
-            lower, upper = _interval(summary, f"{name}[condition[{condition_id}]]")
+            lower, upper = _interval(summary, f"{name}[c{condition_id}]")
             assert lower < cell[name] < upper, (name, condition_id)
     for label, offset in zip(("E1", "E2"), EXPERIMENTS.values()):
         lower, upper = _interval(summary, f"experiment_effect[{label}]")
@@ -666,10 +690,10 @@ def test_fit_recovers_variance_ratios(recovery_fit):
     for condition_id in (1, 2, 3):
         cell = CELLS[condition_id]
         true_ratio = cell["tau"] / CELLS[0]["tau"]
-        lower, upper = _interval(summary, f"tau_ratio[condition={condition_id}]")
+        lower, upper = _interval(summary, f"tau_ratio[c{condition_id}]")
         assert lower < true_ratio < upper, condition_id
     for condition_id in (1, 2):
-        lower, upper = _interval(summary, f"sigma_ratio[condition={condition_id}]")
+        lower, upper = _interval(summary, f"sigma_ratio[c{condition_id}]")
         assert lower < 1 < upper, condition_id
 
 
@@ -681,7 +705,7 @@ def test_fit_recovers_variance_ratios(recovery_fit):
 )
 def test_fit_recovers_sigma_ratio_of_heavy_tailed_cell(recovery_fit):
     summary = recovery_fit.summary().set_index("parameter")
-    lower, upper = _interval(summary, "sigma_ratio[condition=3]")
+    lower, upper = _interval(summary, "sigma_ratio[c3]")
     assert lower < CELLS[3]["sigma"] / CELLS[0]["sigma"] < upper
 
 
@@ -698,7 +722,7 @@ def test_fit_diagnostics_pass(recovery_fit):
 def test_normal_shared_variance_fit_matches_mixed_model(simulated_proportions):
     table = pmod.build_proportion_table(simulated_proportions, *COLUMNS, list(CELLS))
     result = pmod.fit_proportion_model(
-        table, reference_condition=0, draws=500, chains=2, random_seed=3
+        table, genotype=VS_REFERENCE, draws=500, chains=2, random_seed=3
     )
     data = table.assign(x_c=table["log_x"] - result.x_ref)
     mixed = smf.mixedlm(
@@ -715,10 +739,8 @@ def test_normal_shared_variance_fit_matches_mixed_model(simulated_proportions):
         "b": fixed["x_c"],
     }
     for condition_id in (1, 2, 3):
-        expected[f"beta[condition[{condition_id}]]"] = fixed[
-            f"C(condition_id)[T.{condition_id}]"
-        ]
-        expected[f"gamma[condition[{condition_id}]]"] = fixed[
+        expected[f"beta[c{condition_id}]"] = fixed[f"C(condition_id)[T.{condition_id}]"]
+        expected[f"gamma[c{condition_id}]"] = fixed[
             f"x_c:C(condition_id)[T.{condition_id}]"
         ]
     for parameter, value in expected.items():
@@ -733,7 +755,7 @@ def test_student_t_is_closer_to_truth_in_heavy_tailed_cell():
         for likelihood in errors:
             result = pmod.fit_proportion_model(
                 table,
-                reference_condition=0,
+                genotype=VS_REFERENCE,
                 likelihood=likelihood,
                 group_variances=True,
                 x_ref=X0,
@@ -741,11 +763,7 @@ def test_student_t_is_closer_to_truth_in_heavy_tailed_cell():
                 chains=2,
                 random_seed=seed,
             )
-            beta = (
-                result.summary()
-                .set_index("parameter")
-                .loc["beta[condition[3]]", "mean"]
-            )
+            beta = result.summary().set_index("parameter").loc["beta[c3]", "mean"]
             errors[likelihood].append(abs(beta - CELLS[3]["beta"]))
     assert np.mean(errors["student_t"]) < np.mean(errors["normal"])
 
@@ -759,7 +777,7 @@ def _allometry_fit(exponent_range, reference_shape, cells=ALLOMETRY_CELLS):
     )
     return pmod.fit_proportion_model(
         table,
-        reference_condition=0,
+        genotype=VS_REFERENCE,
         reference_shape=reference_shape,
         draws=500,
         chains=2,
@@ -810,10 +828,10 @@ def test_auto_switches_to_spline_for_curved_allometry(curved_auto_fit):
 def test_spline_recovers_beta_of_mutant_in_gaps(curved_auto_fit, curved_linear_fit):
     true_beta = ALLOMETRY_CELLS[1]["beta"]
     spline = curved_auto_fit.summary().set_index("parameter")
-    lower, upper = _interval(spline, "beta[condition[1]]")
+    lower, upper = _interval(spline, "beta[c1]")
     assert lower < true_beta < upper
     linear = curved_linear_fit.summary().set_index("parameter")
-    lower, upper = _interval(linear, "beta[condition[1]]")
+    lower, upper = _interval(linear, "beta[c1]")
     assert upper < true_beta
 
 
@@ -821,10 +839,10 @@ def test_spline_recovers_beta_of_mutant_in_gaps(curved_auto_fit, curved_linear_f
 def test_spline_recovers_gamma_of_mutant_in_low_gaps(low_gap_fits):
     true_gamma = 0.0
     spline = low_gap_fits["spline"].summary().set_index("parameter")
-    lower, upper = _interval(spline, "gamma[condition[1]]")
+    lower, upper = _interval(spline, "gamma[c1]")
     assert lower < true_gamma < upper
     linear = low_gap_fits["linear"].summary().set_index("parameter")
-    lower, upper = _interval(linear, "gamma[condition[1]]")
+    lower, upper = _interval(linear, "gamma[c1]")
     assert upper < true_gamma
 
 
@@ -842,7 +860,7 @@ def test_forced_spline_matches_line_for_straight_allometry(
     spline = straight_spline_fit.summary().set_index("parameter")["mean"]
     linear = straight_auto_fit.summary().set_index("parameter")["mean"]
     assert spline["sd_s"] < 0.01
-    for parameter in ("beta[condition[1]]", "gamma[condition[1]]"):
+    for parameter in ("beta[c1]", "gamma[c1]"):
         assert spline[parameter] == pytest.approx(linear[parameter], abs=0.01)
 
 
@@ -850,7 +868,7 @@ def test_forced_spline_matches_line_for_straight_allometry(
 
 
 def test_cell_offsets_split_offset_into_main_effects_and_interaction():
-    coding = pmod.build_genotype_coding(list(FACTORS_2X2), FACTORS_2X2, REFERENCE_2X2)
+    coding = pmod.build_genotype_coding(GENOTYPE_2X2, [0, 1, 2, 3])
     # the double mutant (condition 3) only spans log_x 3-4
     table = pd.concat(
         [_reference_table({1: [1.0, 2.0]}, condition_id=c) for c in (0, 1, 2)]
@@ -871,7 +889,7 @@ def test_cell_offsets_split_offset_into_main_effects_and_interaction():
         x_ref=2.0,
     )
     offsets = result.cell_offsets(log_x=3.0).set_index("cell")
-    double = offsets.loc["yap1=abt7, tir=col-10"]
+    double = offsets.loc["yap1 + tir"]
     # main effects: 0.10 + 0.20 + (0.01 + 0.02) * 1; interaction: -0.05 + 0.03 * 1
     assert double["expected_mean"] == pytest.approx(0.33)
     assert double["interaction_mean"] == pytest.approx(-0.02)
@@ -879,7 +897,7 @@ def test_cell_offsets_split_offset_into_main_effects_and_interaction():
     assert double["offset_mean_percent"] == pytest.approx(100 * np.expm1(0.31))
     # interaction draws are -0.03 and -0.01
     assert double["interaction_prob_positive"] == 0
-    single = offsets.loc["yap1=abt7, tir=none"]
+    single = offsets.loc["yap1"]
     assert single["expected_mean"] == pytest.approx(single["offset_mean"])
     assert np.isnan(single["interaction_mean"])
     assert np.isnan(single["interaction_prob_positive"])
@@ -891,7 +909,7 @@ def test_cell_offsets_split_offset_into_main_effects_and_interaction():
 
 
 def test_cell_offsets_with_single_factor_coding_have_no_interaction():
-    coding = pmod.build_genotype_coding([0, 1], reference_condition=0)
+    coding = pmod.build_genotype_coding(VS_REFERENCE, [0, 1])
     table = pd.concat(
         [_reference_table({1: [1.0, 2.0]}, condition_id=c) for c in (0, 1)],
         ignore_index=True,
@@ -920,7 +938,7 @@ def _mutant_rows(log_x_by_molt, offset, condition_id=1):
 
 
 def test_molt_positions_compare_data_and_model_offsets():
-    coding = pmod.build_genotype_coding([0, 1], reference_condition=0)
+    coding = pmod.build_genotype_coding(VS_REFERENCE, [0, 1])
     reference = _reference_table({1: [1.0, 1.2], 2: [2.0, 2.2]})
     # mutant molt means: 0.5 (below the reference), 1.6 (gap), 2.5 (above)
     mutant = _mutant_rows({1: [0.4, 0.6], 2: [1.5, 1.7], 3: [2.4, 2.6]}, 0.1)
@@ -938,7 +956,7 @@ def test_molt_positions_compare_data_and_model_offsets():
         x_ref=1.5,
     )
     positions = result.molt_positions().set_index(["cell", "molt"])
-    mutant_rows = positions.loc["condition=1"]
+    mutant_rows = positions.loc["c1"]
     assert mutant_rows["extrapolated"].tolist() == [True, False, True]
     np.testing.assert_allclose(mutant_rows["log_x_mean"], [0.5, 1.6, 2.5])
     np.testing.assert_allclose(mutant_rows["log_x_sd"], np.std([0.4, 0.6], ddof=1))
@@ -946,13 +964,13 @@ def test_molt_positions_compare_data_and_model_offsets():
     np.testing.assert_allclose(mutant_rows["model_offset_mean"], 0.1)
     assert (mutant_rows["n"] == 2).all()
     np.testing.assert_allclose(
-        positions.loc["condition=0", "observed_offset_mean"], 0, atol=1e-12
+        positions.loc["reference", "observed_offset_mean"], 0, atol=1e-12
     )
-    assert not positions.loc["condition=0", "extrapolated"].any()
+    assert not positions.loc["reference", "extrapolated"].any()
 
 
 def test_repeatability_uses_the_residual_standard_deviation():
-    coding = pmod.build_genotype_coding([0, 1], reference_condition=0)
+    coding = pmod.build_genotype_coding(VS_REFERENCE, [0, 1])
     table = _reference_table({1: [1.0, 2.0]})
     posterior = {
         "a": ((), [1.0, 1.0, 1.0]),
@@ -991,7 +1009,7 @@ def test_repeatability_uses_the_residual_standard_deviation():
 
 
 def test_worm_deviations_are_wide_and_differ_by_the_cell_offset():
-    coding = pmod.build_genotype_coding([0, 1], reference_condition=0)
+    coding = pmod.build_genotype_coding(VS_REFERENCE, [0, 1])
     reference = _reference_table({1: [1.0, 1.1], 2: [2.0, 2.1]})
     # worm m1 is missing at molt 2
     mutant = _mutant_rows({1: [1.0, 1.1], 2: [2.0]}, 0.0)
@@ -1032,7 +1050,7 @@ def test_worm_deviations_are_wide_and_differ_by_the_cell_offset():
 
 @pytest.mark.parametrize("likelihood", ["normal", "student_t"])
 def test_penetrance_interval_narrows_with_the_number_of_molts(likelihood):
-    coding = pmod.build_genotype_coding([0, 1], reference_condition=0)
+    coding = pmod.build_genotype_coding(VS_REFERENCE, [0, 1])
     tau, sigma = 0.03, 0.04
     # 95% bound of a worm mean over n molts: 1.96 * sqrt(tau² + sigma² / n)
     bound = {n: 1.96 * np.sqrt(tau**2 + sigma**2 / n) for n in (1, 3)}
@@ -1074,16 +1092,16 @@ def test_penetrance_interval_narrows_with_the_number_of_molts(likelihood):
     penetrance = result.penetrance(random_seed=0, n_simulations=20_000).set_index(
         "cell"
     )
-    mutant = penetrance.loc["condition=1"]
+    mutant = penetrance.loc["c1"]
     assert mutant["n_worms"] == 5
     assert mutant["below_mean"] == pytest.approx(1 / 5)
     assert mutant["above_mean"] == pytest.approx(2 / 5)
     assert mutant["outside_mean"] == pytest.approx(3 / 5)
-    assert penetrance.loc["condition=0", "outside_mean"] == 0
+    assert penetrance.loc["reference", "outside_mean"] == 0
 
 
 def _dispersion_result(sd_by_condition, n_worms=150):
-    coding = pmod.build_genotype_coding(list(sd_by_condition), reference_condition=0)
+    coding = pmod.build_genotype_coding(VS_REFERENCE, list(sd_by_condition))
     rng = np.random.default_rng(0)
     rows = []
     for condition_id, sd in sd_by_condition.items():
@@ -1132,13 +1150,13 @@ def test_molt_dispersion_tests_detect_doubled_residual_sd_with_holm_adjustment()
             np.testing.assert_allclose(
                 group["p_holm"], multipletests(group["p_raw"], method="holm")[1]
             )
-        doubled = tests[tests["cell_a"] == "condition=1"]
+        doubled = tests[tests["cell_a"] == "c1"]
         assert doubled["molt"].tolist() == [1, 2, 3, 4]
         assert (doubled["p_holm"] < 0.05).all()
-        assert doubled["comparison"].iloc[0] == "condition=1 vs condition=0"
+        assert doubled["comparison"].iloc[0] == "c1 vs reference"
 
     explicit = result.molt_dispersion_tests(comparisons=[(1, 2)])
-    assert (explicit["comparison"] == "condition=1 vs condition=2").all()
+    assert (explicit["comparison"] == "c1 vs c2").all()
     with pytest.raises(ValueError, match="family"):
         result.molt_dispersion_tests(family="molt")
 
@@ -1146,7 +1164,7 @@ def test_molt_dispersion_tests_detect_doubled_residual_sd_with_holm_adjustment()
 def test_fit_per_experiment_refuses_auto_reference_shape():
     with pytest.raises(ValueError, match="auto"):
         pmod.fit_per_experiment(
-            _table(0), reference_shape="auto", reference_condition=0, random_seed=0
+            _table(0), reference_shape="auto", genotype=VS_REFERENCE, random_seed=0
         )
 
 
@@ -1169,29 +1187,33 @@ def _fit_simulated(cells, seed, **fit_kwargs):
     table = pmod.build_proportion_table(
         simulate_proportions(seed, cells), *COLUMNS, list(cells)
     )
-    fit_kwargs.setdefault("reference_condition", 0)
+    fit_kwargs.setdefault("genotype", VS_REFERENCE)
     return pmod.fit_proportion_model(
         table, x_ref=X0, draws=500, chains=2, random_seed=seed, **fit_kwargs
     )
 
 
-# 3 x 2 factorial: yap1 in {WT, abt7, abt8} x tir in {none, col-10}
+# 3 x 2 factorial: yap1 in {WT, abt7, abt8} x tir in {none, col-10}, as +/- factors
 FACTORIAL_MAIN = {"abt7": 0.10, "abt8": -0.06, "col-10": 0.05}
 FACTORIAL_INTERACTION = {"abt7": 0.08, "abt8": 0.0}
-FACTORIAL_FACTORS = {
-    0: {"yap1": "WT", "tir": "none"},
-    1: {"yap1": "abt7", "tir": "none"},
-    2: {"yap1": "abt8", "tir": "none"},
-    3: {"yap1": "WT", "tir": "col-10"},
-    4: {"yap1": "abt7", "tir": "col-10"},
-    5: {"yap1": "abt8", "tir": "col-10"},
+FACTORIAL_CELLS = {
+    0: (),
+    1: ("abt7",),
+    2: ("abt8",),
+    3: ("col-10",),
+    4: ("abt7", "col-10"),
+    5: ("abt8", "col-10"),
+}
+FACTORIAL_GENOTYPE = {
+    factor: {c: factor in factors for c, factors in FACTORIAL_CELLS.items()}
+    for factor in FACTORIAL_MAIN
 }
 
 
-def _factorial_beta(levels):
-    beta = sum(FACTORIAL_MAIN.get(level, 0.0) for level in levels.values())
-    if levels["tir"] == "col-10":
-        beta += FACTORIAL_INTERACTION.get(levels["yap1"], 0.0)
+def _factorial_beta(factors):
+    beta = sum(FACTORIAL_MAIN[factor] for factor in factors)
+    if "col-10" in factors:
+        beta += sum(FACTORIAL_INTERACTION.get(factor, 0.0) for factor in factors)
     return beta
 
 
@@ -1199,38 +1221,26 @@ def _factorial_beta(levels):
 def factorial_fit():
     cells = {
         # the abt8 double mutant is small: its whole log_x range is below X0
-        c: _cell(80, _factorial_beta(levels), x_shift=-2.0 if c == 5 else 0.0)
-        for c, levels in FACTORIAL_FACTORS.items()
+        c: _cell(80, _factorial_beta(factors), x_shift=-2.0 if c == 5 else 0.0)
+        for c, factors in FACTORIAL_CELLS.items()
     }
-    return _fit_simulated(
-        cells,
-        seed=7,
-        factors=FACTORIAL_FACTORS,
-        reference={"yap1": "WT", "tir": "none"},
-        reference_condition=None,
-    )
+    return _fit_simulated(cells, seed=7, genotype=FACTORIAL_GENOTYPE)
 
 
 @pytest.mark.slow
 def test_cell_offsets_recover_factorial_interaction(factorial_fit):
     offsets = factorial_fit.cell_offsets().set_index("cell")
     coding = factorial_fit.coding
-    for condition_id, levels in FACTORIAL_FACTORS.items():
-        row = offsets.loc[coding.cell_label(levels)]
-        main = sum(FACTORIAL_MAIN.get(level, 0.0) for level in levels.values())
-        if levels["tir"] == "col-10" and levels["yap1"] != "WT":
-            truth = FACTORIAL_INTERACTION[levels["yap1"]]
+    for condition_id, factors in FACTORIAL_CELLS.items():
+        row = offsets.loc[coding.cell_of_condition(condition_id)]
+        main = sum(FACTORIAL_MAIN[factor] for factor in factors)
+        if len(factors) == 2:
+            truth = FACTORIAL_INTERACTION[factors[0]]
             assert row["interaction_lower"] < truth < row["interaction_upper"]
         else:
             assert np.isnan(row["interaction_mean"])
         # expected is the sum of the fitted main effects at x_ref
-        fitted_main = sum(
-            offsets.loc[
-                coding.cell_label({**coding.reference, name: level}), "offset_mean"
-            ]
-            for name, level in levels.items()
-            if level != coding.reference[name]
-        )
+        fitted_main = sum(offsets.loc[factor, "offset_mean"] for factor in factors)
         assert row["expected_mean"] == pytest.approx(fitted_main)
         assert row["expected_lower"] <= main <= row["expected_upper"]
         assert row["within_cell_range"] == (condition_id != 5)
@@ -1267,7 +1277,9 @@ def test_repeatability_recovers_simulated_variance_shares(variance_fit):
     repeatability = result.repeatability().set_index("cell")
     for condition_id, cell in cells.items():
         truth = cell["tau"] ** 2 / (cell["tau"] ** 2 + cell["sigma"] ** 2)
-        row = repeatability.loc[f"condition={condition_id}"]
+        row = repeatability.loc[
+            "reference" if condition_id == 0 else f"c{condition_id}"
+        ]
         assert row["repeatability_lower"] < truth < row["repeatability_upper"]
 
 
@@ -1275,11 +1287,9 @@ def test_repeatability_recovers_simulated_variance_shares(variance_fit):
 def test_penetrance_is_calibrated_on_the_reference_cell(variance_fit):
     _, result = variance_fit
     penetrance = result.penetrance(prob=0.95).set_index("cell")
-    assert penetrance.loc["condition=0", "outside_mean"] == pytest.approx(
-        0.05, abs=0.03
-    )
-    assert penetrance.loc["condition=1", "outside_mean"] > 0.95
-    assert penetrance.loc["condition=1", "above_mean"] > 0.95
+    assert penetrance.loc["reference", "outside_mean"] == pytest.approx(0.05, abs=0.03)
+    assert penetrance.loc["c1", "outside_mean"] > 0.95
+    assert penetrance.loc["c1", "above_mean"] > 0.95
 
 
 @pytest.fixture(scope="module")
@@ -1304,9 +1314,7 @@ def test_posterior_predictive_kurtosis_flags_heavy_tails_only_under_normal(
         summary = result.ppc_summary(replicated, observed).set_index(
             ["cell", "statistic"]
         )
-        p_values[likelihood] = summary.loc[
-            ("condition=1", "excess_kurtosis"), "p_value"
-        ]
+        p_values[likelihood] = summary.loc[("c1", "excess_kurtosis"), "p_value"]
     assert not 0.05 <= p_values["normal"] <= 0.95
     assert 0.05 <= p_values["student_t"] <= 0.95
 
@@ -1319,363 +1327,27 @@ def test_fit_per_experiment_recovers_common_effects():
     )
     # condition 2 was not imaged in E2
     table = table[~((table["condition_id"] == 2) & (table["experiment"] == "E2"))]
-    with pytest.warns(
-        UserWarning, match=r"E2 has no observations of cells \['condition=2'\]"
-    ):
+    with pytest.warns(UserWarning, match=r"E2 has no observations of cells \['c2'\]"):
         results = pmod.fit_per_experiment(
             table,
             reference_shape="linear",
-            reference_condition=0,
+            genotype=VS_REFERENCE,
             draws=500,
             chains=2,
             random_seed=8,
         )
     assert list(results) == ["E1", "E2"]
-    assert results["E2"].coding.cells == ["condition=0", "condition=1"]
+    assert results["E2"].coding.cells == ["reference", "c1"]
     assert results["E1"].x_ref == results["E2"].x_ref
     comparison = pmod.compare_experiments(results).set_index(
         ["experiment", "parameter"]
     )
     for experiment, result in results.items():
         for condition_id in (1, 2):
-            if f"condition={condition_id}" not in result.coding.cells:
+            if f"c{condition_id}" not in result.coding.cells:
                 continue
-            row = comparison.loc[(experiment, f"beta[condition[{condition_id}]]")]
+            row = comparison.loc[(experiment, f"beta[c{condition_id}]")]
             assert row["lower"] < CELLS[condition_id]["beta"] < row["upper"]
-
-
-# NAMES WITH PUNCTUATION
-
-COLON_FACTORS = {
-    0: {"yap1": "wild type", "tir": "no TIR"},
-    1: {"yap1": "abt7", "tir": "no TIR"},
-    2: {"yap1": "wild type", "tir": "col-10:TIR"},
-    3: {"yap1": "abt7", "tir": "col-10:TIR"},
-}
-COLON_REFERENCE = {"yap1": "wild type", "tir": "no TIR"}
-NAME_CHARACTERS = [":", ";", ",", "(", ")", "[", "]", "=", "+", "/", " ", "µ"]
-# 3 x 2 factorial without the (xyz, col-10) cell, with plain names
-PLAIN_FACTORS = {
-    0: {"yap1": "WT", "tir": "none"},
-    1: {"yap1": "abt7", "tir": "none"},
-    2: {"yap1": "xyz", "tir": "none"},
-    3: {"yap1": "WT", "tir": "col-10"},
-    4: {"yap1": "abt7", "tir": "col-10"},
-}
-PLAIN_REFERENCE = {"yap1": "WT", "tir": "none"}
-
-
-def test_level_with_colon_keeps_its_main_effect_and_interaction():
-    coding = pmod.build_genotype_coding(
-        list(COLON_FACTORS), COLON_FACTORS, COLON_REFERENCE
-    )
-    assert coding.effects == [
-        (("yap1", "abt7"),),
-        (("tir", "col-10:TIR"),),
-        (("yap1", "abt7"), ("tir", "col-10:TIR")),
-    ]
-    np.testing.assert_array_equal(coding.is_main_effect, [True, True, False])
-    np.testing.assert_array_equal(
-        coding.design_matrix([0, 1, 2, 3]).to_numpy(),
-        [[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 1]],
-    )
-
-    table = pd.concat(
-        [_reference_table({1: [1.0, 2.0]}, condition_id=c) for c in COLON_FACTORS],
-        ignore_index=True,
-    )
-    beta = np.array([0.10, 0.20, -0.05])
-    gamma = np.array([0.01, 0.02, 0.03])
-    result = _result(
-        table,
-        coding,
-        {
-            "a": ((), [1.0]),
-            "b": ((), [0.5]),
-            "beta": (("effect",), [beta]),
-            "gamma": (("effect",), [gamma]),
-        },
-        x_ref=2.0,
-    )
-    offsets = result.cell_offsets(log_x=3.0).set_index("cell")
-    double = offsets.loc["yap1=abt7, tir=col-10:TIR"]
-    assert double["expected_mean"] == pytest.approx(0.10 + 0.20 + 0.01 + 0.02)
-    assert double["interaction_mean"] == pytest.approx(-0.05 + 0.03)
-    tir = offsets.loc["yap1=wild type, tir=col-10:TIR"]
-    assert tir["offset_mean"] == pytest.approx(0.22)
-    assert np.isnan(tir["interaction_mean"])
-
-
-def _punctuated(factors, reference, character):
-    """Rename every factor and level of a coding to contain ``character``."""
-
-    def rename(name):
-        return f"{name}{character}x{character}"
-
-    return (
-        {
-            c: {rename(f): rename(level) for f, level in levels.items()}
-            for c, levels in factors.items()
-        },
-        {rename(f): rename(level) for f, level in reference.items()},
-        rename,
-    )
-
-
-@pytest.mark.parametrize("character", NAME_CHARACTERS)
-def test_coding_with_punctuated_names_matches_plain_coding(character):
-    factors, reference, rename = _punctuated(PLAIN_FACTORS, PLAIN_REFERENCE, character)
-    plain = pmod.build_genotype_coding(
-        list(PLAIN_FACTORS), PLAIN_FACTORS, PLAIN_REFERENCE
-    )
-    coding = pmod.build_genotype_coding(list(factors), factors, reference)
-
-    assert coding.effects == [
-        tuple((rename(f), rename(level)) for f, level in effect)
-        for effect in plain.effects
-    ]
-    np.testing.assert_array_equal(coding.is_main_effect, plain.is_main_effect)
-    np.testing.assert_array_equal(
-        coding.design_matrix(list(factors)).to_numpy(),
-        plain.design_matrix(list(factors)).to_numpy(),
-    )
-    assert coding.cells == [
-        ", ".join(f"{rename(f)}={rename(level)}" for f, level in levels.items())
-        for levels in plain.cell_levels
-    ]
-    for condition_id, levels in factors.items():
-        np.testing.assert_array_equal(
-            coding.effect_vector(levels),
-            plain.effect_vector(PLAIN_FACTORS[condition_id]),
-        )
-        label = coding.cell_of_condition(condition_id)
-        for cell in (condition_id, label, levels):
-            assert coding.resolve_cell(cell) == levels
-    with pytest.raises(ValueError, match="fitted cells"):
-        coding.resolve_cell(rename("absent"))
-
-
-def test_effects_with_the_same_label_raise():
-    # the level "1]:y[2" makes the main effect read like the interaction x[1]:y[2]
-    factors = {
-        0: {"x": "0", "y": "0"},
-        1: {"x": "1]:y[2", "y": "0"},
-        2: {"x": "1", "y": "0"},
-        3: {"x": "0", "y": "2"},
-        4: {"x": "1", "y": "2"},
-    }
-    with pytest.raises(ValueError, match=r"effects .*'x\[1\]:y\[2\]'"):
-        pmod.build_genotype_coding(list(factors), factors, {"x": "0", "y": "0"})
-
-
-def test_cells_with_the_same_label_raise():
-    factors = {
-        0: {"a": "0", "b": "0"},
-        1: {"a": "1, b=2", "b": "3"},
-        2: {"a": "1", "b": "2, b=3"},
-    }
-    with pytest.raises(ValueError, match="cells .*'a=1, b=2, b=3'"):
-        pmod.build_genotype_coding(list(factors), factors, {"a": "0", "b": "0"})
-
-
-def test_summary_kind_effect_and_cell_columns_with_bracketed_names():
-    factors = {
-        0: {"yap[1]": "WT", "tir:": "none"},
-        1: {"yap[1]": "abt[7]:x", "tir:": "none"},
-        2: {"yap[1]": "WT", "tir:": "col-10:TIR"},
-        3: {"yap[1]": "abt[7]:x", "tir:": "col-10:TIR"},
-    }
-    coding = pmod.build_genotype_coding(
-        list(factors), factors, {"yap[1]": "WT", "tir:": "none"}
-    )
-    table = pd.concat(
-        [_reference_table({1: [1.0, 2.0]}, condition_id=c) for c in factors],
-        ignore_index=True,
-    )
-    beta = np.array([0.1, 0.2, 0.3])
-    tau = np.array([0.01, 0.02, 0.03, 0.04])
-    posterior = {
-        "a": ((), [1.0]),
-        "b": ((), [0.5]),
-        "beta": (("effect",), [beta]),
-        "gamma": (("effect",), [-beta]),
-        "experiment_effect": (("experiment",), [[0.01, -0.01]]),
-        "nu": ((), [4.0]),
-        "tau": (("cell",), [tau]),
-        "sigma": (("cell",), [2 * tau]),
-    }
-    result = _result(
-        table,
-        coding,
-        posterior,
-        x_ref=1.5,
-        group_variances=True,
-        likelihood="student_t",
-    )
-    summary = result.summary()
-    assert list(summary.columns[:4]) == ["parameter", "kind", "effect", "cell"]
-
-    def rows(kind):
-        return summary[summary["kind"] == kind]
-
-    interaction = "yap[1][abt[7]:x]:tir:[col-10:TIR]"
-    assert rows("beta")["effect"].tolist() == [
-        "yap[1][abt[7]:x]",
-        "tir:[col-10:TIR]",
-        interaction,
-    ]
-    np.testing.assert_allclose(rows("beta")["mean"], beta)
-    np.testing.assert_allclose(rows("gamma")["mean"], -beta)
-    assert rows("beta")["cell"].isna().all()
-    assert rows("beta")["parameter"].iloc[2] == f"beta[{interaction}]"
-    assert rows("experiment_effect")[["effect", "cell"]].isna().all().all()
-    assert len(rows("experiment_effect")) == 2
-    for kind in ("tau", "sigma", "sigma_sd"):
-        assert rows(kind)["cell"].tolist() == coding.cells
-        assert rows(kind)["effect"].isna().all()
-    np.testing.assert_allclose(rows("tau")["mean"], tau)
-    for kind in ("tau_ratio", "sigma_ratio"):
-        assert rows(kind)["cell"].tolist() == coding.cells[1:]
-        np.testing.assert_allclose(rows(kind)["mean"], tau[1:] / tau[0])
-    for kind in ("a", "b", "nu", "sigma_sd_undefined_fraction"):
-        assert len(rows(kind)) == 1
-        assert rows(kind)[["effect", "cell"]].isna().all().all()
-
-    comparison = pmod.compare_experiments({"E1": result})
-    assert (
-        comparison["kind"].tolist()
-        == ["beta"] * 3 + ["gamma"] * 3 + ["tau_ratio"] * 3 + ["sigma_ratio"] * 3
-    )
-    assert comparison["effect"].iloc[:6].tolist() == rows("beta")["effect"].tolist() * 2
-    assert comparison["cell"].iloc[6:].tolist() == coding.cells[1:] * 2
-
-
-def test_molt_dispersion_families_do_not_merge_comparisons_with_the_same_text():
-    # both comparisons read "g=a vs g=b vs g=c"
-    factors = {
-        0: {"g": "a"},
-        1: {"g": "a vs g=b"},
-        2: {"g": "b vs g=c"},
-        3: {"g": "c"},
-    }
-    coding = pmod.build_genotype_coding(list(factors), factors, {"g": "a"})
-    rng = np.random.default_rng(0)
-    table = pd.DataFrame(
-        [
-            {
-                "condition_id": c,
-                "worm_id": f"c{c}_w{w}",
-                "experiment": "E1",
-                "molt": molt,
-                "log_x": 1.0 + molt,
-                "log_y": rng.normal(0, 0.1),
-            }
-            for c in factors
-            for w in range(6)
-            for molt in (1, 2)
-        ]
-    )
-    result = _result(
-        table,
-        coding,
-        {
-            "a": ((), [0.0]),
-            "b": ((), [0.0]),
-            "beta": (("effect",), [np.zeros(3)]),
-            "gamma": (("effect",), [np.zeros(3)]),
-        },
-        x_ref=1.5,
-    )
-    tests = result.molt_dispersion_tests(
-        [(1, 3), ({"g": "a"}, "g=b vs g=c")], family="comparison"
-    )
-    assert tests["comparison"].nunique() == 1
-    assert (tests["family_size"] == 2).all()
-
-
-def _old_coding(coding, effect_names):
-    """A coding as pickled before effects were structured: names only."""
-    old = object.__new__(pmod.GenotypeCoding)
-    old.__dict__.update(
-        factor_names=coding.factor_names,
-        reference=coding.reference,
-        levels=coding.levels,
-        condition_levels=coding.condition_levels,
-        effect_names=effect_names,
-        cells=coding.cells,
-    )
-    return old
-
-
-@pytest.mark.parametrize(
-    "factors, reference, old_effects",
-    [
-        (FACTORS_2X2, REFERENCE_2X2, None),
-        # the old coding dropped the effects whose level contains ":"
-        (COLON_FACTORS, COLON_REFERENCE, ["yap1[abt7]"]),
-    ],
-)
-def test_results_pickled_with_the_old_coding_load(factors, reference, old_effects):
-    coding = pmod.build_genotype_coding(list(factors), factors, reference)
-    effect_names = coding.effect_names if old_effects is None else old_effects
-    table = pd.concat(
-        [_reference_table({1: [1.0, 2.0]}, condition_id=c) for c in factors],
-        ignore_index=True,
-    )
-    n_effects = len(effect_names)
-    result = _result(
-        table,
-        SimpleNamespace(effect_names=effect_names, cells=coding.cells),
-        {
-            "a": ((), [1.0]),
-            "b": ((), [0.5]),
-            "tau": ((), [0.1]),
-            "sigma": ((), [0.1]),
-            "beta": (("effect",), [0.1 * np.arange(1, n_effects + 1)]),
-            "gamma": (("effect",), [np.zeros(n_effects)]),
-        },
-        x_ref=1.5,
-    )
-    result.coding = _old_coding(coding, effect_names)
-
-    loaded = pickle.loads(pickle.dumps(result))
-    assert loaded.coding == coding
-    if old_effects is None:
-        summary = loaded.summary()
-        np.testing.assert_allclose(
-            summary.loc[summary["kind"] == "beta", "mean"], [0.1, 0.2, 0.3]
-        )
-        assert pickle.loads(pickle.dumps(loaded)).coding == coding
-    else:
-        with pytest.raises(ValueError, match="must be refitted"):
-            loaded.summary()
-        with pytest.raises(ValueError, match="must be refitted"):
-            loaded.cell_offsets()
-
-
-@pytest.mark.slow
-def test_fit_recovers_interaction_of_level_with_colon():
-    beta = {0: 0.0, 1: 0.10, 2: -0.05, 3: 0.10 - 0.05 + 0.08}
-    cells = {c: _cell(80, beta[c]) for c in COLON_FACTORS}
-    result = _fit_simulated(
-        cells,
-        seed=11,
-        factors=COLON_FACTORS,
-        reference=COLON_REFERENCE,
-        reference_condition=None,
-        reference_shape="linear",
-    )
-    summary = result.summary()
-    interaction = summary[
-        (summary["kind"] == "beta")
-        & (summary["effect"] == "yap1[abt7]:tir[col-10:TIR]")
-    ].iloc[0]
-    assert interaction["lower"] < 0.08 < interaction["upper"]
-    assert interaction["lower"] > 0
-    offsets = result.cell_offsets().set_index("cell")
-    double = offsets.loc["yap1=abt7, tir=col-10:TIR"]
-    assert double["interaction_lower"] < 0.08 < double["interaction_upper"]
-    assert double["expected_lower"] < 0.05 < double["expected_upper"]
 
 
 # SAMPLING AT DEVELOPMENT PERCENTAGES
@@ -1884,7 +1556,7 @@ def test_ecdysis_table_adds_timepoints_and_keeps_its_columns(simulated_proportio
 
 
 def test_resolve_timepoint_accepts_molts_values_and_labels():
-    coding = pmod.build_genotype_coding([0], reference_condition=0)
+    coding = pmod.build_genotype_coding(VS_REFERENCE, [0])
     ecdysis = _result(
         _reference_table({1: [1.0, 1.1], 2: [2.0, 2.1]}), coding, {"a": ((), [1.0])}, 0
     )
@@ -1910,40 +1582,6 @@ def test_resolve_timepoint_accepts_molts_values_and_labels():
         percentages.resolve_timepoint(2)
 
 
-def test_percentage_results_pickled_with_percent_labels_relabel_molts():
-    coding = pmod.build_genotype_coding([0], reference_condition=0)
-    table = _reference_table({1: [1.0, 1.1], 2: [2.0, 2.1]})
-    table["timepoint"] = table["molt"].map({1: 0.125, 2: 0.25})
-    table["timepoint_label"] = table["molt"].map({1: "12.5%", 2: "25%"})
-    table.attrs["sampling"] = "percentages"
-    result = pickle.loads(pickle.dumps(_result(table, coding, {"a": ((), [1.0])}, 0)))
-    assert result.timepoints()["timepoint_label"].tolist() == ["12.5%", "M1"]
-    assert result.table.attrs["sampling"] == "percentages"
-
-
-def test_results_pickled_before_timepoints_and_provenance_load():
-    coding = pmod.build_genotype_coding([0], reference_condition=0)
-    table = _reference_table({1: [1.0, 1.1], 2: [2.0, 2.1]})
-    result = _result(table, coding, {"a": ((), [1.0]), "b": ((), [0.5])}, 0.0)
-    result.linear_misfit = result.reference_residuals_by_molt()
-    # strip what older versions did not have
-    del result.__dict__["provenance"]
-    result.table = result.table.drop(columns=["timepoint", "timepoint_label"])
-    result.linear_misfit = result.linear_misfit.drop(
-        columns=["timepoint", "timepoint_label"]
-    )
-
-    loaded = pickle.loads(pickle.dumps(result))
-    assert loaded.provenance is None
-    assert loaded.sampling == "ecdysis"
-    assert loaded.linear_misfit["timepoint_label"].tolist() == ["M1", "M2"]
-    pd.testing.assert_frame_equal(
-        loaded.reference_residuals_by_timepoint(),
-        loaded.reference_residuals_by_molt(),
-    )
-    assert loaded.reference_residuals_by_molt()["molt"].tolist() == [1, 2]
-
-
 @pytest.fixture(scope="module")
 def percentage_fit():
     return fit_series_proportions(), list(FIT_PERCENTAGES)
@@ -1952,7 +1590,7 @@ def percentage_fit():
 @pytest.mark.slow
 def test_percentage_fit_recovers_the_offset(percentage_fit):
     result, _ = percentage_fit
-    beta = result.summary().set_index("parameter").loc["beta[condition[1]]"]
+    beta = result.summary().set_index("parameter").loc["beta[c1]"]
     assert beta["lower"] < SERIES_CELLS[1]["beta"] < beta["upper"]
     assert result.provenance["sampling"] == "percentages"
     assert result.provenance["percentages"] == [
