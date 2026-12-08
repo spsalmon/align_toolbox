@@ -249,7 +249,7 @@ def fit_series_proportions():
     Sampled briefly and shared by every test of the session that uses it.
     """
     table = pmod.build_proportion_table(
-        simulate_series_proportions(seed=3),
+        simulate_series_proportions(seed=9),
         "volume",
         "pharynx_volume",
         list(SERIES_CELLS),
