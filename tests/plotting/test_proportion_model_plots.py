@@ -761,6 +761,7 @@ def fitted_percentages():
 
 
 @pytest.mark.slow
+@pytest.mark.xdist_group("series")
 def test_fitted_percentage_plots_use_timepoint_labels(fitted_percentages):
     labels = ["10%", "20%", "M1", "40%", "60%", "M3", "90%", "M4"]
     fig = pmp.plot_timepoint_dispersion(fitted_percentages, show_swarm=False)

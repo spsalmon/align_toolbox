@@ -1,10 +1,25 @@
 """Simulated proportion data with known parameters for the proportion model tests."""
 
+import os
 from functools import cache
 
 import numpy as np
 
 from align_toolbox.data_analysis import proportion_model as pmod
+
+# under pytest-xdist each worker samples its chains in one process, so that the
+# workers, not the chains, share the cores
+SAMPLER_CORES = 1 if os.environ.get("PYTEST_XDIST_WORKER") else None
+# short runs for the small simulated models: tuning as long as the draws. PyMC's
+# sampler, because nutpie spends ~5 s compiling each model, longer than it saves
+# on runs this short
+QUICK_SAMPLING = {
+    "draws": 500,
+    "tune": 500,
+    "chains": 2,
+    "cores": SAMPLER_CORES,
+    "nuts_sampler": "pymc",
+}
 
 # log body size at molts 1-4: clusters ~0.1 wide, separated by gaps
 MOLT_CENTERS = np.array([10.0, 11.0, 12.0, 13.0])
@@ -248,5 +263,7 @@ def fit_series_proportions():
         draws=300,
         tune=300,
         chains=2,
+        cores=SAMPLER_CORES,
+        nuts_sampler="pymc",
         random_seed=5,
     )

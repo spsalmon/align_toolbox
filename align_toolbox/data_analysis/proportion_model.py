@@ -51,6 +51,7 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 LIKELIHOODS = ("normal", "student_t")
+NUTS_SAMPLERS = ("pymc", "nutpie")
 REFERENCE_SHAPES = ("linear", "spline", "auto")
 SUPPORT_LABELS = ("in", "gap", "out")
 REFERENCE_CELL = "reference"
@@ -80,6 +81,11 @@ OUTLIER_ROBUST_SDS = 3.0
 
 LINEAR_TARGET_ACCEPT = 0.9
 SPLINE_TARGET_ACCEPT = 0.99
+# nutpie samples the line 2-4x faster than PyMC per effective draw, but mixes the
+# spline's sd_s and spline_z 3-6x worse per draw, which leaves their ESS below
+# MIN_ESS at the default draws
+LINEAR_NUTS_SAMPLER = "nutpie"
+SPLINE_NUTS_SAMPLER = "pymc"
 
 
 # DATA PREPARATION
@@ -2541,10 +2547,13 @@ def fit_provenance(table: pd.DataFrame, fit_arguments: dict) -> dict:
 def _with_provenance(
     result: ProportionModelResult, table: pd.DataFrame, fit_arguments: dict
 ) -> ProportionModelResult:
-    """Set ``result.provenance``, adding the centering point and reference shape used."""
+    """Set ``result.provenance``, adding the centering point, reference shape and sampler used."""
     result.provenance = fit_provenance(table, fit_arguments)
     result.provenance["x_ref_used"] = float(result.x_ref)
     result.provenance["reference_shape_used"] = result.reference_shape_used
+    result.provenance["nuts_sampler_used"] = result.idata["posterior"].attrs.get(
+        "inference_library"
+    )
     return result
 
 
@@ -2617,6 +2626,7 @@ def fit_proportion_model(
     random_seed: int,
     progressbar: bool = False,
     cores: int | None = None,
+    nuts_sampler: Literal["pymc", "nutpie"] | None = None,
     reference_shape: Literal["linear", "spline", "auto"] = "auto",
     linearity_threshold: float = 0.03,
     n_knots: int = 10,
@@ -2679,6 +2689,10 @@ def fit_proportion_model(
         progressbar (bool): Show the sampling progress bar. (default: False)
         cores (int or None): Chains sampled in parallel; ``None`` keeps PyMC's
             default. (default: None)
+        nuts_sampler (str or None): NUTS implementation, ``"pymc"`` or
+            ``"nutpie"``; ``None`` uses nutpie for the line, which it samples
+            several times faster, and PyMC for the spline, whose smoothness scale
+            ``sd_s`` nutpie mixes poorly. (default: None)
         reference_shape (str): ``"linear"``, ``"spline"`` or ``"auto"``.
             (default: "auto")
         linearity_threshold (float): Per-timepoint misfit of the line, as a fraction,
@@ -2697,7 +2711,7 @@ def fit_proportion_model(
             R-hat exceeds 1.01, an ESS is below 400, or any transition diverged.
 
     Raises:
-        ValueError: If ``likelihood`` or ``reference_shape`` is unknown,
+        ValueError: If ``likelihood``, ``nuts_sampler`` or ``reference_shape`` is unknown,
             ``random_seed`` is not an int, the table is empty, the spline
             settings are invalid, or the genotype coding is invalid.
     """
@@ -2710,6 +2724,11 @@ def fit_proportion_model(
         raise ValueError(
             f"Invalid reference_shape {reference_shape!r}; expected one of "
             f"{REFERENCE_SHAPES}."
+        )
+    if nuts_sampler is not None and nuts_sampler not in NUTS_SAMPLERS:
+        raise ValueError(
+            f"Invalid nuts_sampler {nuts_sampler!r}; expected one of {NUTS_SAMPLERS} "
+            "or None."
         )
     if not linearity_threshold > 0:
         raise ValueError(
@@ -2744,6 +2763,7 @@ def fit_proportion_model(
 
     def sample(basis):
         default_accept = LINEAR_TARGET_ACCEPT if basis is None else SPLINE_TARGET_ACCEPT
+        default_sampler = LINEAR_NUTS_SAMPLER if basis is None else SPLINE_NUTS_SAMPLER
         return _sample_proportion_model(
             table,
             coding,
@@ -2756,6 +2776,11 @@ def fit_proportion_model(
                 **sampler_kwargs,
                 "target_accept": (
                     default_accept if target_accept is None else target_accept
+                ),
+                # always explicit: left unset, PyMC picks nutpie whenever it is
+                # installed
+                "nuts_sampler": (
+                    default_sampler if nuts_sampler is None else nuts_sampler
                 ),
             },
         )

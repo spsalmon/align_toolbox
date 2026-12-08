@@ -46,6 +46,8 @@ dependencies = [
     "statsmodels",
     "statannotations",
     "pymc",
+    "nutpie",
+    "numba",
     "arviz",
 ]
 
@@ -60,6 +62,7 @@ dev=[
     "pre-commit",
     "pytest",
     "pytest-cov",
+    "pytest-xdist",
 ]
 
 [build-system]
@@ -70,10 +73,11 @@ build-backend = "setuptools.build_meta"
 testpaths = ["tests"]
 # import the checked-out package, never a stale copy in site-packages
 pythonpath = ["."]
-# sampling tests take minutes; run them with `pytest -m slow`
+# sampling tests take minutes; run them with `pytest -m slow -n auto --dist loadgroup`
 addopts = ["--import-mode=importlib", "--strict-markers", "-ra", "-m", "not slow"]
 markers = [
     "slow: fits a model by MCMC sampling; deselected by default",
+    "xdist_group: tests sharing a fitted fixture, run on one pytest-xdist worker",
 ]
 filterwarnings = [
     "ignore::DeprecationWarning",
