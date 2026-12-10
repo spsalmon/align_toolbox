@@ -33,6 +33,7 @@ from .utils_plotting import (
     add_legend,
     create_fixed_ax_sized_fig,
     get_colors,
+    set_scale,
 )
 
 DEFAULT_PALETTE = "colorblind"
@@ -141,6 +142,36 @@ def _cell_styles(
     return color_of, label_of
 
 
+def _cell_linestyles(
+    result: ProportionModelResult, linestyles: dict | list | None
+) -> dict[str, Any]:
+    """
+    Map every cell of the fit to a matplotlib line style, solid by default.
+
+    Parameters:
+        result (ProportionModelResult): Fitted model.
+        linestyles (dict, list or None): Line styles keyed by condition id or cell
+            label, or one per cell in ``coding.cells`` order.
+
+    Returns:
+        dict[str, Any]: Line style of each cell label.
+    """
+    linestyle_of = dict.fromkeys(result.coding.cells, "-")
+    linestyle_of.update(_values_by_cell(result.coding, linestyles, "linestyles"))
+    return linestyle_of
+
+
+def _extrapolated_linestyle(linestyle: Any) -> str:
+    """Style of extrapolated segments: dashed, or dotted for a curve that is itself dashed."""
+    return ":" if linestyle in ("--", "dashed") else "--"
+
+
+def _style_error_bars(container: Any, linestyle: Any) -> None:
+    """Draw the bars of an ``errorbar`` container in ``linestyle``."""
+    for bars in container.lines[2]:
+        bars.set_linestyle(linestyle)
+
+
 def _resolve_cells(
     result: ProportionModelResult,
     cells: list[CellSpec] | None,
@@ -218,10 +249,11 @@ def _plot_segments(
     y: np.ndarray,
     solid: np.ndarray,
     label: str | None = None,
+    linestyle: Any = "-",
     **line_kwargs,
 ) -> list[Line2D]:
     """
-    Draw a curve solid where ``solid`` is ``True`` and dashed elsewhere.
+    Draw a curve in ``linestyle`` where ``solid`` is ``True`` and dashed elsewhere.
 
     Dashed runs extend to the neighbouring solid points so the curve stays
     continuous, while solid runs never reach into dashed territory.
@@ -233,6 +265,8 @@ def _plot_segments(
         solid (np.ndarray): Boolean mask of shape ``(n_points,)``.
         label (str or None): Legend label, put on the first solid segment, or on
             the first segment when none is solid. (default: None)
+        linestyle (Any): Style of the solid runs; the others are dashed, or
+            dotted when ``linestyle`` is itself dashed. (default: "-")
         **line_kwargs: Forwarded to ``ax.plot``.
 
     Returns:
@@ -253,7 +287,7 @@ def _plot_segments(
         (line,) = ax.plot(
             x[start:end],
             y[start:end],
-            linestyle="-" if is_solid else "--",
+            linestyle=linestyle if is_solid else _extrapolated_linestyle(linestyle),
             label=line_label,
             **line_kwargs,
         )
@@ -471,6 +505,7 @@ def plot_proportion_scaling(
     n_grid: int = 200,
     random_seed: int | None = None,
     colors: dict | list | None = None,
+    linestyles: dict | list | None = None,
     labels: dict | list | None = None,
     x_label: str | None = None,
     y_label: str | None = None,
@@ -482,7 +517,8 @@ def plot_proportion_scaling(
     Plot each genotype's per-timepoint geometric means of Y against X on log–log axes, with the reference fit.
 
     Points are ``exp(mean)`` of ``log_x`` and ``log_y`` from ``timepoint_positions``
-    with asymmetric bars ``exp(mean ± sd)``. The reference curve from
+    with asymmetric bars ``exp(mean ± sd)``, joined by a thin line in the cell's
+    line style. The reference curve from
     ``reference_curve`` is solid inside the reference cell's ``log_x`` range and
     dashed where it is extrapolated, with its 95% credible band and, lighter, the
     predictive band of a new reference worm from ``reference_predictive_interval``.
@@ -503,6 +539,8 @@ def plot_proportion_scaling(
             the sampling seed. (default: None)
         colors (dict, list or None): Cell colors keyed by condition id or cell
             label, or one per cell in ``coding.cells`` order. (default: None)
+        linestyles (dict, list or None): Cell line styles, like ``colors``;
+            cells without one are solid. (default: None)
         labels (dict, list or None): Cell display names, like ``colors``.
             (default: None)
         x_label (str or None): X-axis label; defaults to the X column name.
@@ -521,6 +559,7 @@ def plot_proportion_scaling(
         matplotlib.figure.Figure: The figure holding the plot.
     """
     color_of, label_of = _cell_styles(result, colors, labels)
+    linestyle_of = _cell_linestyles(result, linestyles)
     selected = _resolve_cells(result, cells)
     x_name, y_name = _measurement_names(result)
     fig, ax, owns_figure = _single_axes(ax, ax_size)
@@ -545,7 +584,19 @@ def plot_proportion_scaling(
         y_mean = timepoints["log_y_mean"].to_numpy()
         x_sd = np.nan_to_num(timepoints["log_x_sd"].to_numpy())
         y_sd = np.nan_to_num(timepoints["log_y_sd"].to_numpy())
-        ax.errorbar(
+        ax.plot(
+            np.exp(x_mean),
+            np.exp(y_mean),
+            color=color,
+            linestyle=linestyle_of[cell],
+            linewidth=1,
+            marker="o",
+            ms=5,
+            zorder=3,
+            label=label_of[cell],
+            gid=f"molts_link|{cell}",
+        )
+        container = ax.errorbar(
             np.exp(x_mean),
             np.exp(y_mean),
             xerr=_interval_errors(
@@ -559,9 +610,9 @@ def plot_proportion_scaling(
             color=color,
             capsize=2,
             zorder=4,
-            label=label_of[cell],
             gid=f"molts|{cell}",
         )
+        _style_error_bars(container, linestyle_of[cell])
 
     if show_reference or show_predictive_band:
         log_x = result.table["log_x"].to_numpy()[np.isin(row_cells, selected)]
@@ -620,6 +671,7 @@ def plot_offset_curves(
     markers: Literal["observed", "model"] | None = "observed",
     n_grid: int = 200,
     colors: dict | list | None = None,
+    linestyles: dict | list | None = None,
     labels: dict | list | None = None,
     x_label: str | None = None,
     y_label: str | None = None,
@@ -634,9 +686,10 @@ def plot_offset_curves(
     ``reference_curve`` around its mean, i.e. how precisely the reference curve
     itself is known. Bands and curves of every cell span only from its first to
     its last timepoint centroid, the cell's mean ``log_x`` at a timepoint. Each
-    non-reference cell's ``group_offset_curve`` is solid inside the reference
-    cell's overall observed ``log_x`` range, including gaps between reference
-    timepoints, and dashed beyond it. Markers sit at each cell's timepoint
+    non-reference cell's ``group_offset_curve`` is drawn in the cell's line style
+    (solid by default) inside the reference cell's overall observed ``log_x``
+    range, including gaps between reference timepoints, and dashed beyond it
+    (dotted for a cell whose own style is dashed). Markers sit at each cell's timepoint
     centroids, the reference cell included, show the observed or the model
     offset from ``timepoint_positions`` with its interval, and are joined by a
     faint dotted line.
@@ -651,6 +704,8 @@ def plot_offset_curves(
         n_grid (int): Number of points of each curve. (default: 200)
         colors (dict, list or None): Cell colors keyed by condition id or cell
             label, or one per cell in ``coding.cells`` order. (default: None)
+        linestyles (dict, list or None): Cell line styles, like ``colors``;
+            cells without one are solid. (default: None)
         labels (dict, list or None): Cell display names, like ``colors``.
             (default: None)
         x_label (str or None): X-axis label; defaults to the X column name.
@@ -675,6 +730,7 @@ def plot_offset_curves(
             f"`markers` must be 'observed', 'model' or None, got {markers!r}."
         )
     color_of, label_of = _cell_styles(result, colors, labels)
+    linestyle_of = _cell_linestyles(result, linestyles)
     selected = _resolve_cells(result, cells, include_reference=False)
     reference = result.coding.reference_cell
     x_name, y_name = _measurement_names(result)
@@ -685,6 +741,7 @@ def plot_offset_curves(
     ax.axhline(
         0,
         color=color_of[reference],
+        linestyle=linestyle_of[reference],
         linewidth=2,
         zorder=1,
         label=label_of[reference],
@@ -724,6 +781,7 @@ def plot_offset_curves(
             log_ratio_to_percentage(curve["mean"]),
             within,
             label=label_of[cell],
+            linestyle=linestyle_of[cell],
             color=color,
             linewidth=2,
             gid=f"offset|{cell}",
@@ -744,7 +802,7 @@ def plot_offset_curves(
                 zorder=4,
                 gid=f"offset_link|{cell}",
             )
-            ax.errorbar(
+            container = ax.errorbar(
                 centroids,
                 center,
                 yerr=_interval_errors(
@@ -759,9 +817,112 @@ def plot_offset_curves(
                 zorder=4,
                 gid=f"offset_markers|{cell}",
             )
+            _style_error_bars(container, linestyle_of[cell])
 
     ax.set_xscale("log")
     _format_log_axis(ax.xaxis)
+    ax.set_xlabel(x_name if x_label is None else x_label)
+    ax.set_ylabel(
+        f"Size-matched {y_name} offset (%, {INTERVAL_LABEL})"
+        if y_label is None
+        else y_label
+    )
+    _add_legend(ax, [ax], legend_placement)
+    return _finish(fig, owns_figure)
+
+
+def plot_offset(
+    result: ProportionModelResult,
+    cells: list[CellSpec] | None = None,
+    values: Literal["model", "observed"] = "model",
+    log_scale: tuple[bool, bool] | bool = (True, False),
+    colors: dict | list | None = None,
+    linestyles: dict | list | None = None,
+    labels: dict | list | None = None,
+    x_label: str | None = None,
+    y_label: str | None = None,
+    ax: matplotlib.axes.Axes | None = None,
+    ax_size: tuple[float, float] | None = None,
+    legend_placement: str | None = "best",
+) -> matplotlib.figure.Figure:
+    """
+    Plot each genotype's size-matched offset from the reference cell at each timepoint, in percent.
+
+    Drawn like ``plot_deviation_from_model_at_ecdysis``: one line with markers
+    per cell through its timepoints, at the cell's geometric mean X
+    (``exp(log_x_mean)``) and its offset from ``timepoint_positions``, with the
+    95% interval as error bars. The reference cell is the line at 0.
+
+    Parameters:
+        result (ProportionModelResult): Fitted model.
+        cells (list or None): Cells to plot, as condition ids or cell labels;
+            ``None`` plots all. (default: None)
+        values (str): ``"model"`` (``model_offset``, the posterior offset of the
+            cell at its mean size) or ``"observed"`` (``observed_offset``, the
+            data's mean deviation from the reference curve). (default: "model")
+        log_scale (tuple[bool, bool] or bool): Scale spec passed to
+            ``set_scale``. (default: (True, False))
+        colors (dict, list or None): Cell colors keyed by condition id or cell
+            label, or one per cell in ``coding.cells`` order. (default: None)
+        linestyles (dict, list or None): Cell line styles, like ``colors``;
+            cells without one are solid. (default: None)
+        labels (dict, list or None): Cell display names, like ``colors``.
+            (default: None)
+        x_label (str or None): X-axis label; defaults to the X column name.
+            (default: None)
+        y_label (str or None): Y-axis label. (default: None)
+        ax (matplotlib.axes.Axes or None): Axes to draw into; no figure is
+            created or shown when given. (default: None)
+        ax_size (tuple[float, float] or None): Axes size in inches of a new
+            figure. (default: None)
+        legend_placement (str or None): Placement passed to ``add_legend``;
+            ``None`` hides the legend. (default: "best")
+
+    Returns:
+        matplotlib.figure.Figure: The figure holding the plot.
+
+    Raises:
+        ValueError: If ``values`` is not ``"model"`` or ``"observed"``.
+    """
+    if values not in ("model", "observed"):
+        raise ValueError(f"`values` must be 'model' or 'observed', got {values!r}.")
+    color_of, label_of = _cell_styles(result, colors, labels)
+    linestyle_of = _cell_linestyles(result, linestyles)
+    selected = _resolve_cells(result, cells)
+    x_name, y_name = _measurement_names(result)
+    fig, ax, owns_figure = _single_axes(ax, ax_size)
+    positions = result.timepoint_positions()
+    prefix = f"{values}_offset"
+
+    for cell in selected:
+        timepoints = positions[positions["cell"] == cell]
+        x = np.exp(timepoints["log_x_mean"].to_numpy(dtype=float))
+        center = timepoints[f"{prefix}_mean_percent"].to_numpy(dtype=float)
+        ax.plot(
+            x,
+            center,
+            label=label_of[cell],
+            color=color_of[cell],
+            linestyle=linestyle_of[cell],
+            marker="o",
+            gid=f"offset|{cell}",
+        )
+        container = ax.errorbar(
+            x,
+            center,
+            yerr=_interval_errors(
+                center,
+                timepoints[f"{prefix}_lower_percent"],
+                timepoints[f"{prefix}_upper_percent"],
+            ),
+            color=color_of[cell],
+            fmt="o",
+            capsize=3,
+            gid=f"offset_markers|{cell}",
+        )
+        _style_error_bars(container, linestyle_of[cell])
+
+    set_scale(ax, log_scale)
     ax.set_xlabel(x_name if x_label is None else x_label)
     ax.set_ylabel(
         f"Size-matched {y_name} offset (%, {INTERVAL_LABEL})"
@@ -780,6 +941,7 @@ def plot_genotype_interaction(
     annotate_interaction: bool = False,
     n_draws: int | None = None,
     colors: dict | list | None = None,
+    linestyles: dict | list | None = None,
     labels: dict | list | None = None,
     title: str | None = None,
     x_label: str | None = None,
@@ -799,7 +961,9 @@ def plot_genotype_interaction(
     outside their own observed range are drawn as diamonds, since their offset
     at that size is extrapolated.
 
-    Each line takes the color of its cell without ``x_factor``, so it matches that genotype in the other plots.
+    Each line takes the color and line style of its cell without ``x_factor``,
+    so it matches that genotype in the other plots; each cell's error bar takes
+    the cell's own line style.
 
     Parameters:
         result (ProportionModelResult): Fitted model.
@@ -815,6 +979,8 @@ def plot_genotype_interaction(
             uses all. (default: None)
         colors (dict, list or None): Cell colors keyed by condition id or cell
             label, or one per cell in ``coding.cells`` order. (default: None)
+        linestyles (dict, list or None): Cell line styles, like ``colors``;
+            cells without one are solid. (default: None)
         labels (dict, list or None): Cell display names, like ``colors``.
             (default: None)
         title (str or None): Axes title; ``None`` uses the default, ``""``
@@ -856,6 +1022,7 @@ def plot_genotype_interaction(
             "from the plotted cells."
         )
     color_of, label_of = _cell_styles(result, colors, labels)
+    linestyle_of = _cell_linestyles(result, linestyles)
     x_name, y_name = _measurement_names(result)
     fig, ax, owns_figure = _single_axes(ax, ax_size, default_size=(3.0, 3.0))
     offsets = result.cell_offsets(log_x=log_x, n_draws=n_draws).set_index("cell")
@@ -897,6 +1064,7 @@ def plot_genotype_interaction(
             x,
             rows["offset_mean_percent"].to_numpy(dtype=float),
             color=color,
+            linestyle=linestyle_of.get(cell_of(bool(k), False), "-"),
             linewidth=2,
             zorder=3,
             label=f"{line_factor} {level}",
@@ -904,7 +1072,7 @@ def plot_genotype_interaction(
         )
         for xi, cell, row in points:
             extrapolated = not row["within_cell_range"]
-            ax.errorbar(
+            container = ax.errorbar(
                 xi,
                 row["offset_mean_percent"],
                 yerr=_interval_errors(
@@ -919,6 +1087,7 @@ def plot_genotype_interaction(
                 zorder=4,
                 gid=f"offset|{cell}",
             )
+            _style_error_bars(container, linestyle_of[cell])
             if annotate_interaction and not np.isnan(row["interaction_mean_percent"]):
                 ax.annotate(
                     f"{row['interaction_mean_percent']:+.1f}% "
@@ -957,6 +1126,7 @@ def plot_variance_components(
     cells: list[CellSpec] | None = None,
     show_repeatability: bool = False,
     colors: dict | list | None = None,
+    linestyles: dict | list | None = None,
     labels: dict | list | None = None,
     x_label: str | None = None,
     y_label: str | None = None,
@@ -979,6 +1149,8 @@ def plot_variance_components(
         show_repeatability (bool): Add the repeatability panel. (default: False)
         colors (dict, list or None): Cell colors keyed by condition id or cell
             label, or one per cell in ``coding.cells`` order. (default: None)
+        linestyles (dict, list or None): Line styles of the cells' error bars,
+            like ``colors``; solid by default. (default: None)
         labels (dict, list or None): Cell display names, like ``colors``.
             (default: None)
         x_label (str or None): X-axis label. (default: None)
@@ -1002,6 +1174,7 @@ def plot_variance_components(
             "Variance components per genotype need a fit with group_variances=True."
         )
     color_of, label_of = _cell_styles(result, colors, labels)
+    linestyle_of = _cell_linestyles(result, linestyles)
     reference_label = label_of[result.coding.reference_cell]
     selected = _resolve_cells(result, cells, include_reference=False)
     fig, axes, owns_figure = _panel_axes(
@@ -1014,7 +1187,7 @@ def plot_variance_components(
     for i, cell in enumerate(selected):
         for name, shift, marker in (("tau", -0.12, "o"), ("sigma", 0.12, "s")):
             row = ratios.loc[(f"{name}_ratio", cell)]
-            ratio_ax.errorbar(
+            container = ratio_ax.errorbar(
                 i + shift,
                 row["mean"],
                 yerr=_interval_errors(row["mean"], row["lower"], row["upper"]),
@@ -1024,6 +1197,7 @@ def plot_variance_components(
                 capsize=2,
                 gid=f"{name}_ratio|{cell}",
             )
+            _style_error_bars(container, linestyle_of[cell])
     ratio_ax.axhline(1, color="0.5", linewidth=0.8, zorder=1)
     ratio_ax.set_yscale("log")
     _format_log_axis(ratio_ax.yaxis, plain=True)
@@ -1049,7 +1223,7 @@ def plot_variance_components(
         repeatability_cells = _resolve_cells(result, cells)
         for i, cell in enumerate(repeatability_cells):
             row = repeatability.loc[cell]
-            repeatability_ax.errorbar(
+            container = repeatability_ax.errorbar(
                 i,
                 row["repeatability_mean"],
                 yerr=_interval_errors(
@@ -1063,6 +1237,7 @@ def plot_variance_components(
                 capsize=2,
                 gid=f"repeatability|{cell}",
             )
+            _style_error_bars(container, linestyle_of[cell])
         repeatability_ax.set_ylim(0, 1)
         repeatability_ax.set_xticks(
             range(len(repeatability_cells)),
@@ -1223,6 +1398,7 @@ def plot_penetrance(
     n_draws: int | None = None,
     random_seed: int | None = None,
     colors: dict | list | None = None,
+    linestyles: dict | list | None = None,
     labels: dict | list | None = None,
     x_label: str | None = None,
     y_label: str | None = None,
@@ -1253,6 +1429,8 @@ def plot_penetrance(
         random_seed (int or None): Seed used when computing. (default: None)
         colors (dict, list or None): Cell colors keyed by condition id or cell
             label, or one per cell in ``coding.cells`` order. (default: None)
+        linestyles (dict, list or None): Line styles of the cells' bar outlines
+            and error bars, like ``colors``; solid by default. (default: None)
         labels (dict, list or None): Cell display names, like ``colors``.
             (default: None)
         x_label (str or None): X-axis label. (default: None)
@@ -1274,20 +1452,23 @@ def plot_penetrance(
         )
     table = penetrance.set_index("cell")
     color_of, label_of = _cell_styles(result, colors, labels)
+    linestyle_of = _cell_linestyles(result, linestyles)
     selected = _resolve_cells(result, cells)
     fig, ax, owns_figure = _single_axes(ax, ax_size)
 
-    def interval(x, center, lower, upper, gid):
+    def interval(x, center, lower, upper, gid, linestyle):
         errors = _interval_errors(center, lower, upper)
         # a fraction pinned at 0 or 1 in every draw has no interval to draw
         if errors.any():
-            ax.errorbar(
+            container = ax.errorbar(
                 x, center, yerr=errors, fmt="none", ecolor="black", capsize=2, gid=gid
             )
+            _style_error_bars(container, linestyle)
 
     for i, cell in enumerate(selected):
         row = table.loc[cell]
         color = color_of[cell]
+        linestyle = linestyle_of[cell]
         if split_direction:
             below, above = row["below_mean"], row["above_mean"]
             ax.bar(
@@ -1298,6 +1479,7 @@ def plot_penetrance(
                 alpha=0.45,
                 hatch="///",
                 edgecolor=color,
+                linestyle=linestyle,
                 gid=f"below|{cell}",
             )
             ax.bar(
@@ -1307,6 +1489,7 @@ def plot_penetrance(
                 width=0.6,
                 color=color,
                 edgecolor=color,
+                linestyle=linestyle,
                 gid=f"above|{cell}",
             )
             interval(
@@ -1315,6 +1498,7 @@ def plot_penetrance(
                 row["below_lower"],
                 row["below_upper"],
                 f"below_interval|{cell}",
+                linestyle,
             )
             interval(
                 i + 0.1,
@@ -1322,6 +1506,7 @@ def plot_penetrance(
                 below + row["above_lower"],
                 below + row["above_upper"],
                 f"above_interval|{cell}",
+                linestyle,
             )
             top = max(
                 row["below_upper"],
@@ -1334,6 +1519,7 @@ def plot_penetrance(
                 width=0.6,
                 color=color,
                 edgecolor=color,
+                linestyle=linestyle,
                 gid=f"outside|{cell}",
             )
             interval(
@@ -1342,6 +1528,7 @@ def plot_penetrance(
                 row["outside_lower"],
                 row["outside_upper"],
                 f"outside_interval|{cell}",
+                linestyle,
             )
             top = row["outside_upper"]
         if row["extrapolated_fraction"] > 0:
@@ -1600,6 +1787,7 @@ def plot_posterior_predictive_check(
     random_seed: int | None = None,
     ncols: int | None = None,
     colors: dict | list | None = None,
+    linestyles: dict | list | None = None,
     labels: dict | list | None = None,
     x_label: str | None = None,
     y_label: str | None = None,
@@ -1632,6 +1820,8 @@ def plot_posterior_predictive_check(
         ncols (int or None): Panel columns of a new figure. (default: None)
         colors (dict, list or None): Cell colors keyed by condition id or cell
             label, or one per cell in ``coding.cells`` order. (default: None)
+        linestyles (dict, list or None): Line styles of the observed curves,
+            like ``colors``; solid by default. (default: None)
         labels (dict, list or None): Cell display names, like ``colors``.
             (default: None)
         x_label (str or None): X-axis label. (default: None)
@@ -1666,6 +1856,7 @@ def plot_posterior_predictive_check(
     )
 
     color_of, label_of = _cell_styles(result, colors, labels)
+    linestyle_of = _cell_linestyles(result, linestyles)
     selected = _resolve_cells(result, cells)
     fig, axes, owns_figure = _panel_axes(len(selected), ax, ax_size, ncols)
     p_values = ppc.set_index(["cell", "statistic"])["p_value"]
@@ -1701,6 +1892,7 @@ def plot_posterior_predictive_check(
             kind,
             grid,
             color=color_of[cell],
+            linestyle=linestyle_of[cell],
             linewidth=2,
             zorder=3,
             gid=f"observed|{cell}",

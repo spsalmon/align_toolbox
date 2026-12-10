@@ -191,6 +191,7 @@ def _calls(result, tables):
     return {
         "scaling": (lambda **kw: pmp.plot_proportion_scaling(result, **kw), 1),
         "offsets": (lambda **kw: pmp.plot_offset_curves(result, **kw), 1),
+        "offset_points": (lambda **kw: pmp.plot_offset(result, **kw), 1),
         "interaction": (
             lambda **kw: pmp.plot_genotype_interaction(
                 result, x_factor="col-10", line_factor="abt7", **kw
@@ -239,6 +240,7 @@ def _calls(result, tables):
 PLOTS = [
     "scaling",
     "offsets",
+    "offset_points",
     "interaction",
     "variance",
     "consistency",
@@ -459,6 +461,108 @@ def test_percent_display_matches_model_log_ratios(result):
     np.testing.assert_allclose(
         points.get_offsets(), log_ratio_to_percentage(complete.to_numpy())
     )
+
+
+@pytest.mark.parametrize("values", ["model", "observed"])
+def test_offset_points_are_timepoint_offsets_at_mean_size(result, values):
+    ax = pmp.plot_offset(result, values=values).axes[0]
+    positions = result.timepoint_positions()
+    assert _gid_cells(ax, "offset|") == set(result.coding.cells)
+    for cell in result.coding.cells:
+        rows = positions[positions["cell"] == cell]
+        (line,) = _with_gid(ax, f"offset|{cell}")
+        np.testing.assert_allclose(line.get_xdata(), np.exp(rows["log_x_mean"]))
+        np.testing.assert_allclose(
+            line.get_ydata(),
+            log_ratio_to_percentage(rows[f"{values}_offset_mean"]),
+        )
+        (bars,) = (
+            c
+            for c in ax.collections
+            if c.get_gid() == f"offset_markers|{cell}" and isinstance(c, LineCollection)
+        )
+        lows, highs = np.array(
+            [sorted(segment[:, 1]) for segment in bars.get_segments()]
+        ).T
+        np.testing.assert_allclose(lows, rows[f"{values}_offset_lower_percent"])
+        np.testing.assert_allclose(highs, rows[f"{values}_offset_upper_percent"])
+    if values == "model":
+        (reference,) = _with_gid(ax, f"offset|{result.coding.reference_cell}")
+        np.testing.assert_allclose(reference.get_ydata(), 0, atol=1e-12)
+    assert ax.get_xscale() == "log" and ax.get_yscale() == "linear"
+    with pytest.raises(ValueError, match="values"):
+        pmp.plot_offset(result, values="median")
+
+
+def _is_dashed(artist):
+    if isinstance(artist, LineCollection):
+        return artist.get_linestyle()[0][1] is not None
+    return artist.get_linestyle() == "--"
+
+
+def test_linestyles_follow_cells_in_every_plot(result, tables):
+    # condition 1 is the shifted cell
+    styles = {1: "--"}
+    other = result.coding.reference_cell
+
+    def bars(ax, gid):
+        return [
+            c
+            for c in ax.collections
+            if c.get_gid() == gid and isinstance(c, LineCollection)
+        ]
+
+    ax = pmp.plot_offset(result, linestyles=styles).axes[0]
+    assert _is_dashed(_with_gid(ax, f"offset|{SHIFTED_CELL}")[0])
+    assert not _is_dashed(_with_gid(ax, f"offset|{other}")[0])
+    assert all(map(_is_dashed, bars(ax, f"offset_markers|{SHIFTED_CELL}")))
+    assert not any(map(_is_dashed, bars(ax, f"offset_markers|{other}")))
+    legend = {
+        t.get_text(): h
+        for t, h in zip(ax.get_legend().get_texts(), ax.get_legend().legend_handles)
+    }
+    assert legend[SHIFTED_CELL].get_linestyle() == "--"
+
+    # the dashed cell's extrapolated segments are dotted instead of dashed
+    ax = pmp.plot_offset_curves(result, linestyles=styles).axes[0]
+    assert {
+        line.get_linestyle() for line in _with_gid(ax, f"offset|{SHIFTED_CELL}")
+    } <= {"--", ":"}
+    assert "--" in {
+        line.get_linestyle() for line in _with_gid(ax, f"offset|{SHIFTED_CELL}")
+    }
+
+    ax = pmp.plot_proportion_scaling(result, linestyles=styles).axes[0]
+    assert _is_dashed(_with_gid(ax, f"molts_link|{SHIFTED_CELL}")[0])
+    assert not _is_dashed(_with_gid(ax, f"molts_link|{other}")[0])
+
+    ax = pmp.plot_genotype_interaction(
+        result, x_factor="col-10", line_factor="abt7", linestyles=styles
+    ).axes[0]
+    assert _is_dashed(_with_gid(ax, "line|+")[0])
+    assert not _is_dashed(_with_gid(ax, "line|−")[0])
+
+    fig = pmp.plot_variance_components(result, linestyles=styles)
+    assert all(map(_is_dashed, bars(fig.axes[0], f"tau_ratio|{SHIFTED_CELL}")))
+
+    ax = pmp.plot_penetrance(
+        result, penetrance=tables.penetrance, linestyles=styles
+    ).axes[0]
+    assert _with_gid(ax, f"above|{SHIFTED_CELL}")[0].get_linestyle() == "--"
+
+    fig = pmp.plot_posterior_predictive_check(
+        result,
+        n_draws=20,
+        residuals=tables.residuals,
+        ppc=tables.ppc,
+        linestyles=styles,
+    )
+    observed = [
+        line
+        for panel in fig.axes
+        for line in _with_gid(panel, f"observed|{SHIFTED_CELL}")
+    ]
+    assert observed and all(map(_is_dashed, observed))
 
 
 def test_individual_consistency_shares_equal_limits_and_counts_dropped_worms(result):
