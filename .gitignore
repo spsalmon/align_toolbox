@@ -152,3 +152,6 @@ lightning_logs/
 
 *.out
 *.err
+
+# written by the release workflow, see .github/workflows/python-publish.yml
+align_toolbox/_build_info.py

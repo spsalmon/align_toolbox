@@ -2466,7 +2466,21 @@ def to_json_compatible(value: object) -> object:
 
 
 def _git_commit() -> str | None:
-    """Commit of the git checkout holding this module, or ``None`` outside one."""
+    """
+    Commit of the align_toolbox code that is running, or ``None`` if unknown.
+
+    An installed release is not a git checkout: its commit is the one the release
+    workflow recorded in ``align_toolbox/_build_info.py`` when it built the
+    package. That file is git-ignored and exists only in release builds;
+    otherwise (an editable install) the commit is ``HEAD`` of the checkout
+    holding this module.
+    """
+    try:
+        from align_toolbox._build_info import GIT_COMMIT
+
+        return GIT_COMMIT or None
+    except ImportError:
+        pass
     try:
         completed = subprocess.run(
             ["git", "rev-parse", "HEAD"],
@@ -2507,8 +2521,8 @@ def fit_provenance(table: pd.DataFrame, fit_arguments: dict) -> dict:
             ``condition_ids``, ``genotype`` (the factors of each modelled
             condition), ``fit_arguments``, ``priors`` (the prior
             constants of the model), ``data_hash`` (``table_data_hash``),
-            ``align_toolbox_version``, ``git_commit`` (``None`` outside a git
-            checkout) and ``created`` (UTC, ISO 8601).
+            ``align_toolbox_version``, ``git_commit`` (see ``_git_commit``;
+            ``None`` when unknown) and ``created`` (UTC, ISO 8601).
     """
     attrs = table.attrs
     return to_json_compatible(
