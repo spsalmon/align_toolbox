@@ -1,6 +1,6 @@
 [project]
 name = "align_toolbox"
-version = "1.0.1"
+version = "1.0.2"
 authors = [
   {name="Sacha Psalmon", email="sacha.psalmon@unibe.ch" },
   {name="Boris Gusev", email="boris.gusev@unibe.ch" }
