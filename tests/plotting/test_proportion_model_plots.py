@@ -393,23 +393,24 @@ def test_offset_curves_span_molt_centroids_and_dash_beyond_reference(result):
     assert ((solid_x > gap * 0.99) & (solid_x < gap * 1.01)).any()
 
 
-def test_reference_curve_is_dashed_only_where_extrapolated(result):
-    ax = pmp.plot_proportion_scaling(result).axes[0]
-    row_cells = result.table["condition_id"].map(result.coding.cell_of_condition)
-    reference_log_x = result.table.loc[
-        row_cells == result.coding.reference_cell, "log_x"
-    ]
-    lower, upper = np.exp(reference_log_x.agg(["min", "max"]))
-    segments = _with_gid(ax, "reference_curve")
-    (solid,) = (s for s in segments if s.get_linestyle() == "-")
-    dashed = [s for s in segments if s.get_linestyle() == "--"]
-    # the shifted genotype reaches past the largest reference worm
-    assert dashed
-    assert solid.get_xdata().min() == pytest.approx(lower)
-    assert solid.get_xdata().max() == pytest.approx(upper)
-    for segment in dashed:
-        x = segment.get_xdata()
-        assert (x <= lower * (1 + 1e-12)).all() or (x >= upper * (1 - 1e-12)).all()
+def test_scaling_fits_span_only_the_timepoint_means_and_limits_hug_the_data(result):
+    ax = pmp.plot_proportion_scaling(result, show_points=True).axes[0]
+    positions = result.timepoint_positions()
+    for cell in result.coding.cells:
+        (fit,) = _with_gid(ax, f"fit|{cell}")
+        rows = positions[positions["cell"] == cell]
+        x = np.log(fit.get_xdata())
+        assert x.min() == pytest.approx(rows["log_x_mean"].min())
+        assert x.max() == pytest.approx(rows["log_x_mean"].max())
+        expected = (
+            result.reference_curve(x)["mean"] + result.group_offset_curve(cell, x)["mean"]
+        )
+        np.testing.assert_allclose(np.log(fit.get_ydata()), expected)
+    for limits, column in ((ax.get_xlim(), "log_x"), (ax.get_ylim(), "log_y")):
+        lower = (positions[f"{column}_mean"] - positions[f"{column}_sd"]).min()
+        upper = (positions[f"{column}_mean"] + positions[f"{column}_sd"]).max()
+        margin = 0.05 * (upper - lower)
+        np.testing.assert_allclose(np.log(limits), [lower - margin, upper + margin])
 
 
 def test_percent_display_matches_model_log_ratios(result):
@@ -533,8 +534,8 @@ def test_linestyles_follow_cells_in_every_plot(result, tables):
     }
 
     ax = pmp.plot_proportion_scaling(result, linestyles=styles).axes[0]
-    assert _is_dashed(_with_gid(ax, f"molts_link|{SHIFTED_CELL}")[0])
-    assert not _is_dashed(_with_gid(ax, f"molts_link|{other}")[0])
+    assert _is_dashed(_with_gid(ax, f"fit|{SHIFTED_CELL}")[0])
+    assert not _is_dashed(_with_gid(ax, f"fit|{other}")[0])
 
     ax = pmp.plot_genotype_interaction(
         result, x_factor="col-10", line_factor="abt7", linestyles=styles

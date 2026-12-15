@@ -38,7 +38,6 @@ from .utils_plotting import (
 
 DEFAULT_PALETTE = "colorblind"
 REFERENCE_COLOR = "grey"
-REFERENCE_CURVE_COLOR = "black"
 INTERVAL_LABEL = "95% CrI"
 
 DEFAULT_AX_SIZE = (3.5, 3.0)
@@ -499,11 +498,7 @@ def plot_proportion_scaling(
     result: ProportionModelResult,
     cells: list[CellSpec] | None = None,
     show_points: bool = False,
-    show_reference: bool = True,
-    show_predictive_band: bool = True,
-    prob: float = 0.95,
     n_grid: int = 200,
-    random_seed: int | None = None,
     colors: dict | list | None = None,
     linestyles: dict | list | None = None,
     labels: dict | list | None = None,
@@ -514,29 +509,22 @@ def plot_proportion_scaling(
     legend_placement: str | None = "outside right",
 ) -> matplotlib.figure.Figure:
     """
-    Plot each genotype's per-timepoint geometric means of Y against X on log–log axes, with the reference fit.
+    Plot each genotype's per-timepoint geometric means of Y against X on log–log axes, with the genotype's fitted curve.
 
-    Points are ``exp(mean)`` of ``log_x`` and ``log_y`` from ``timepoint_positions``
-    with asymmetric bars ``exp(mean ± sd)``, joined by a thin line in the cell's
-    line style. The reference curve from
-    ``reference_curve`` is solid inside the reference cell's ``log_x`` range and
-    dashed where it is extrapolated, with its 95% credible band and, lighter, the
-    predictive band of a new reference worm from ``reference_predictive_interval``.
+    Markers are ``exp(mean)`` of ``log_x`` and ``log_y`` from ``timepoint_positions``
+    with asymmetric bars ``exp(mean ± sd)``, the population spread, in the
+    cell's color and line style. Each cell's fit, ``reference_curve`` plus its
+    ``group_offset_curve`` (the average experiment), is drawn in the cell's color
+    and line style from its first to its last timepoint centroid, so nothing is
+    extrapolated. The axis limits hug the markers and their bars.
 
     Parameters:
         result (ProportionModelResult): Fitted model.
         cells (list or None): Cells to plot, as condition ids or cell labels;
             ``None`` plots all. (default: None)
-        show_points (bool): Add the individual observations as faint points.
-            (default: False)
-        show_reference (bool): Draw the reference curve and its credible band.
-            (default: True)
-        show_predictive_band (bool): Draw the reference predictive band.
-            (default: True)
-        prob (float): Probability mass of the predictive band. (default: 0.95)
-        n_grid (int): Number of points of the reference curve. (default: 200)
-        random_seed (int or None): Seed of the predictive draws; ``None`` reuses
-            the sampling seed. (default: None)
+        show_points (bool): Add the individual observations as faint points;
+            they do not widen the axis limits. (default: False)
+        n_grid (int): Number of points of each fitted curve. (default: 200)
         colors (dict, list or None): Cell colors keyed by condition id or cell
             label, or one per cell in ``coding.cells`` order. (default: None)
         linestyles (dict, list or None): Cell line styles, like ``colors``;
@@ -565,9 +553,11 @@ def plot_proportion_scaling(
     fig, ax, owns_figure = _single_axes(ax, ax_size)
     row_cells = _row_cells(result)
     positions = result.timepoint_positions()
+    x_bounds, y_bounds = [], []
 
     for cell in selected:
         color = color_of[cell]
+        linestyle = linestyle_of[cell]
         if show_points:
             rows = result.table[row_cells == cell]
             ax.scatter(
@@ -584,18 +574,8 @@ def plot_proportion_scaling(
         y_mean = timepoints["log_y_mean"].to_numpy()
         x_sd = np.nan_to_num(timepoints["log_x_sd"].to_numpy())
         y_sd = np.nan_to_num(timepoints["log_y_sd"].to_numpy())
-        ax.plot(
-            np.exp(x_mean),
-            np.exp(y_mean),
-            color=color,
-            linestyle=linestyle_of[cell],
-            linewidth=1,
-            marker="o",
-            ms=5,
-            zorder=3,
-            label=label_of[cell],
-            gid=f"molts_link|{cell}",
-        )
+        x_bounds += [x_mean - x_sd, x_mean + x_sd]
+        y_bounds += [y_mean - y_sd, y_mean + y_sd]
         container = ax.errorbar(
             np.exp(x_mean),
             np.exp(y_mean),
@@ -606,57 +586,35 @@ def plot_proportion_scaling(
                 np.exp(y_mean), np.exp(y_mean - y_sd), np.exp(y_mean + y_sd)
             ),
             fmt="o",
-            ms=5,
+            ms=4,
             color=color,
-            capsize=2,
+            elinewidth=0.8,
+            capsize=0,
             zorder=4,
             gid=f"molts|{cell}",
         )
-        _style_error_bars(container, linestyle_of[cell])
+        _style_error_bars(container, linestyle)
 
-    if show_reference or show_predictive_band:
-        log_x = result.table["log_x"].to_numpy()[np.isin(row_cells, selected)]
-        grid = _grid_with_bounds(
-            log_x.min(), log_x.max(), n_grid, _reference_range(result)
+        grid = np.linspace(x_mean.min(), x_mean.max(), n_grid)
+        fit = result.reference_curve(grid)["mean"].to_numpy()
+        fit = fit + result.group_offset_curve(cell, grid)["mean"].to_numpy()
+        ax.plot(
+            np.exp(grid),
+            np.exp(fit),
+            color=color,
+            linestyle=linestyle,
+            linewidth=1.5,
+            zorder=3,
+            label=label_of[cell],
+            gid=f"fit|{cell}",
         )
-        band_color = color_of[result.coding.reference_cell]
-        if show_predictive_band:
-            band = result.reference_predictive_interval(
-                grid, prob=prob, random_seed=random_seed
-            )
-            ax.fill_between(
-                np.exp(grid),
-                np.exp(band["lower"]),
-                np.exp(band["upper"]),
-                color=band_color,
-                alpha=0.12,
-                linewidth=0,
-                gid="predictive_band",
-            )
-        if show_reference:
-            curve = result.reference_curve(grid)
-            ax.fill_between(
-                np.exp(grid),
-                np.exp(curve["lower"]),
-                np.exp(curve["upper"]),
-                color=band_color,
-                alpha=0.35,
-                linewidth=0,
-                gid="reference_band",
-            )
-            _plot_segments(
-                ax,
-                np.exp(grid),
-                np.exp(curve["mean"]),
-                ~curve["extrapolated"].to_numpy(),
-                color=REFERENCE_CURVE_COLOR,
-                linewidth=2,
-                zorder=3,
-                gid="reference_curve",
-            )
 
     ax.set_xscale("log")
     ax.set_yscale("log")
+    for set_limits, bounds in ((ax.set_xlim, x_bounds), (ax.set_ylim, y_bounds)):
+        lower, upper = np.min(np.concatenate(bounds)), np.max(np.concatenate(bounds))
+        margin = 0.05 * (upper - lower)
+        set_limits(np.exp(lower - margin), np.exp(upper + margin))
     _format_log_axis(ax.xaxis)
     _format_log_axis(ax.yaxis)
     ax.set_xlabel(x_name if x_label is None else x_label)
